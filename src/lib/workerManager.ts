@@ -1,7 +1,8 @@
 import { wrap, Remote } from 'comlink'
 import type { PDFWorkerAPI } from '../workers/pdfWorker'
-import type { OCRWorkerAPI } from '../workers/ocrWorker'
+import type { OCRWorkerAPI, OCROptions } from '../workers/ocrWorker'
 import type { ImageWorkerAPI } from '../workers/imageWorker'
+import { processPdfSecurity, type PdfPermissions } from './pdfSecurity'
 
 class WorkerManager {
   private pdfWorker: Remote<PDFWorkerAPI> | null = null
@@ -88,7 +89,7 @@ class WorkerManager {
         return await pdfWorker.compressPDF(jobConfig.file, jobConfig.options?.config || jobConfig.options)
 
       case 'encrypt':
-        return await pdfWorker.encryptPDF(
+        return await this.encryptPDF(
           jobConfig.file,
           jobConfig.userPassword,
           jobConfig.ownerPassword,
@@ -96,7 +97,7 @@ class WorkerManager {
         )
 
       case 'decrypt':
-        return await pdfWorker.decryptPDF(jobConfig.file, jobConfig.password)
+        return await this.decryptPDF(jobConfig.file, jobConfig.password)
 
       case 'rotate':
         return await pdfWorker.rotatePages(jobConfig.file, jobConfig.rotations)
@@ -293,9 +294,7 @@ class WorkerManager {
 
   async performOCR(
     imageData: ImageData,
-    options: {
-      language?: string
-    } = {}
+    options: OCROptions = {}
   ): Promise<any> {
     const worker = await this.getOCRWorker()
     return worker.performOCR(imageData, options)
@@ -354,10 +353,11 @@ class WorkerManager {
   async convertPDFPageToImage(
     pdfData: Uint8Array,
     pageIndex: number,
-    format: 'png' | 'jpeg' | 'webp' = 'png'
+    format: 'png' | 'jpeg' | 'webp' = 'png',
+    options: { dpi?: number; quality?: number } = {}
   ): Promise<Uint8Array> {
     const worker = await this.getPDFWorker()
-    return worker.convertPDFPageToImage(pdfData, pageIndex, format)
+    return worker.convertPDFPageToImage(pdfData, pageIndex, format, options)
   }
 
   async createSearchablePDF(pdfData: Uint8Array, options: any = {}): Promise<Uint8Array> {
@@ -384,6 +384,11 @@ class WorkerManager {
     return await pdfWorker.addInvisibleText(pdfData, pagesOcrData, scale)
   }
 
+  async addInvisibleText(pdfData: Uint8Array, pagesOcrData: any[], scale: number): Promise<Uint8Array> {
+    const worker = await this.getPDFWorker()
+    return worker.addInvisibleText(pdfData, pagesOcrData, scale)
+  }
+
   async compressPDF(pdfData: Uint8Array, options: any = {}): Promise<Uint8Array> {
     const worker = await this.getPDFWorker()
     return worker.compressPDF(pdfData, options)
@@ -392,18 +397,15 @@ class WorkerManager {
   async encryptPDF(
     pdfData: Uint8Array,
     userPassword: string,
-    ownerPassword?: string,
-    permissions?: any
+    ownerPassword = '',
+    permissions: PdfPermissions = { printing: 'full', modify: 'all', extract: true }
   ): Promise<Uint8Array> {
-    const worker = await this.getPDFWorker()
-    return worker.encryptPDF(pdfData, userPassword, ownerPassword, permissions)
+    return processPdfSecurity(pdfData, { mode: 'encrypt', userPassword, ownerPassword, permissions })
   }
 
   async decryptPDF(pdfData: Uint8Array, password: string): Promise<Uint8Array> {
-    const worker = await this.getPDFWorker()
-    return worker.decryptPDF(pdfData, password)
+    return processPdfSecurity(pdfData, { mode: 'decrypt', password })
   }
-
 }
 
 // Export singleton instance

@@ -227,6 +227,7 @@ const InterleaveTool: React.FC = () => {
       }
 
       const result = await workerManager.interleavePages(pdfDatas, interleaveOptions)
+      const outputPageCount = await workerManager.getPageCount(result)
       
       // Create new file with interleaved content
       const blob = new Blob([new Uint8Array(result)], { type: 'application/pdf' })
@@ -236,7 +237,7 @@ const InterleaveTool: React.FC = () => {
         id: `interleave-${Date.now()}`,
         name: fileName,
         size: blob.size,
-        pageCount: calculateOutputPages(),
+        pageCount: outputPageCount,
         data: new Uint8Array(await blob.arrayBuffer()),
         lastModified: Date.now()
       })
@@ -474,12 +475,12 @@ const InterleaveTool: React.FC = () => {
                   <label className="flex items-center">
                     <input
                       type="checkbox"
-                      checked={options.preserveOrder}
-                      onChange={(e) => setOptions({ ...options, preserveOrder: e.target.checked })}
+                      checked={!options.preserveOrder}
+                      onChange={(e) => setOptions({ ...options, preserveOrder: !e.target.checked })}
                       className="mr-2"
                     />
                     <span className="text-sm text-gray-700 dark:text-gray-300">
-                      Preserve page order within documents
+                      Reverse page order within each document
                     </span>
                   </label>
                   

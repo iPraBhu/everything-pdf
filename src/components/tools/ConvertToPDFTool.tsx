@@ -1,7 +1,8 @@
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, FileText, Download, RefreshCw, Image, Plus, Trash2, RotateCw, Eye, Grid3x3, Layers, Type, Crop, Settings } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { useAppStore, type PDFFile } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
+import { workerManager } from '../../lib/workerManager'
 import {
   buildPdfFromInputs,
   calculateEstimatedPdfPages,
@@ -13,6 +14,8 @@ const ConvertToPDFTool: React.FC = () => {
   const [inputFiles, setInputFiles] = useState<InputFile[]>([])
   const [isDragOver, setIsDragOver] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
+  const [errorMessage, setErrorMessage] = useState('')
+  const [result, setResult] = useState<PDFFile | null>(null)
   const [activeTab, setActiveTab] = useState<'files' | 'pages' | 'images' | 'text' | 'output'>('files')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -31,13 +34,11 @@ const ConvertToPDFTool: React.FC = () => {
       right: 72
     },
     imageSettings: {
-      quality: 85,
       dpi: 300,
-      compression: 'auto',
       resizeMode: 'fit'
     },
     textSettings: {
-      fontFamily: 'Times New Roman',
+      fontFamily: 'Times Roman',
       fontSize: 12,
       lineHeight: 1.5,
       encoding: 'auto'
@@ -51,7 +52,7 @@ const ConvertToPDFTool: React.FC = () => {
     }
   })
 
-  const supportedImageTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/bmp', 'image/tiff', 'image/webp']
+  const supportedImageTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/bmp', 'image/webp']
   const supportedTextTypes = ['text/plain', 'text/html', 'text/csv']
   const supportedDocumentTypes = ['application/vnd.openxmlformats-officedocument.wordprocessingml.document']
 
@@ -62,13 +63,13 @@ const ConvertToPDFTool: React.FC = () => {
     custom: { width: 8.5, height: 11, label: 'Custom' }
   }
 
-  const fontFamilies = [
-    'Times New Roman', 'Arial', 'Helvetica', 'Courier New', 'Georgia', 
-    'Verdana', 'Trebuchet MS', 'Comic Sans MS', 'Impact'
-  ]
+  const fontFamilies = ['Times Roman', 'Helvetica', 'Courier']
 
   const handleFileSelect = async (files: FileList) => {
+    if (isProcessing) return
+    setResult(null)
     const newFiles: InputFile[] = []
+    const rejected: string[] = []
     
     for (let i = 0; i < files.length; i++) {
       const file = files[i]
@@ -92,20 +93,21 @@ const ConvertToPDFTool: React.FC = () => {
         }
 
         newFiles.push(inputFile)
+      } else {
+        rejected.push(file.name)
       }
     }
 
-    if (newFiles.length > 0) {
-      setInputFiles(prev => [...prev, ...newFiles])
-    } else {
-      alert('No supported files were selected. Please select images, text files, or documents.')
+    setErrorMessage(rejected.length ? 'Unsupported files: ' + rejected.join(', ') : '')
+    if (newFiles.length) {
+      setInputFiles(prev => [...prev, ...newFiles.map((file, index) => ({ ...file, order: prev.length + index }))])
     }
   }
 
   const getFileType = (file: File): 'image' | 'text' | 'document' | null => {
-    if (supportedImageTypes.includes(file.type)) return 'image'
-    if (supportedTextTypes.includes(file.type)) return 'text'
-    if (supportedDocumentTypes.includes(file.type)) return 'document'
+    if (supportedImageTypes.includes(file.type) || /\.(?:jpe?g|png|gif|bmp|webp)$/i.test(file.name)) return 'image'
+    if (supportedTextTypes.includes(file.type) || /\.(?:txt|html?|csv)$/i.test(file.name)) return 'text'
+    if (supportedDocumentTypes.includes(file.type) || /\.docx$/i.test(file.name)) return 'document'
     return null
   }
 
@@ -159,9 +161,11 @@ const ConvertToPDFTool: React.FC = () => {
   }
 
   const handleConvertToPDF = async () => {
-    if (inputFiles.length === 0) return
+    if (inputFiles.length === 0 || isProcessing) return
 
     setIsProcessing(true)
+    setErrorMessage('')
+    setResult(null)
     const jobId = `convert-to-pdf-${Date.now()}`
     
     try {
@@ -182,28 +186,23 @@ const ConvertToPDFTool: React.FC = () => {
       const pdfContent = await buildPdfFromInputs(inputFiles, options)
       
       updateJob(jobId, { progress: 90 })
+      const outputPageCount = await workerManager.getPageCount(pdfContent)
 
       // Create converted file
       const outputFileName = options.outputSettings.title || 
         `converted_${inputFiles.length}_files_${Date.now()}.pdf`
       const finalFileName = outputFileName.endsWith('.pdf') ? outputFileName : `${outputFileName}.pdf`
-      const pdfBuffer = pdfContent.buffer.slice(
-        pdfContent.byteOffset,
-        pdfContent.byteOffset + pdfContent.byteLength
-      ) as ArrayBuffer
-      
-      const pdfFile = {
-        id: `converted-${Date.now()}`,
+      const pdfFile: PDFFile = {
+        id: jobId,
         name: finalFileName,
         size: pdfContent.byteLength,
-        type: 'application/pdf',
         lastModified: Date.now(),
-        file: new File([pdfBuffer], finalFileName, { type: 'application/pdf' }),
-        pageCount: calculateEstimatedPdfPages(inputFiles),
+        pageCount: outputPageCount,
         data: pdfContent
-      } as any
-      
+      }
+
       addFile(pdfFile)
+      setResult(pdfFile)
 
       updateJob(jobId, {
         status: 'completed',
@@ -213,11 +212,12 @@ const ConvertToPDFTool: React.FC = () => {
 
       console.log('PDF conversion completed', {
         files: inputFiles.length,
-        outputPages: calculateEstimatedPdfPages(inputFiles)
+        outputPages: outputPageCount
       })
 
     } catch (error) {
       console.error('Error converting to PDF:', error)
+      setErrorMessage(error instanceof Error ? error.message : 'Could not create the PDF.')
       updateJob(jobId, {
         status: 'failed',
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -226,6 +226,15 @@ const ConvertToPDFTool: React.FC = () => {
     } finally {
       setIsProcessing(false)
     }
+  }
+
+  const downloadResult = (file: PDFFile) => {
+    const url = URL.createObjectURL(new Blob([new Uint8Array(file.data)], { type: 'application/pdf' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = file.name
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -244,7 +253,7 @@ const ConvertToPDFTool: React.FC = () => {
     if (e.dataTransfer.files) {
       handleFileSelect(e.dataTransfer.files)
     }
-  }, [])
+  }, [isProcessing])
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files) {
@@ -276,7 +285,7 @@ const ConvertToPDFTool: React.FC = () => {
             </div>
             <div>
               <h1 className="text-xl font-semibold text-gray-900 dark:text-gray-100">Convert to PDF</h1>
-              <p className="text-sm text-gray-500 dark:text-gray-400">Convert images, text files, and documents to PDF</p>
+              <p className="text-sm text-gray-500 dark:text-gray-400">Combine images, text files, and the text from Word documents into one PDF</p>
             </div>
           </div>
           {inputFiles.length > 0 && (
@@ -299,6 +308,13 @@ const ConvertToPDFTool: React.FC = () => {
       <div className="flex-1 flex overflow-hidden">
         {/* Main Content */}
         <div className="flex-1 overflow-auto p-6 space-y-6">
+          {errorMessage && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{errorMessage}</p>}
+          {result && (
+            <div className="flex flex-wrap items-center gap-3">
+              <p role="status">{result.name} is ready.</p>
+              <button type="button" className="btn btn-secondary" onClick={() => downloadResult(result)}>Download PDF</button>
+            </div>
+          )}
           {/* File Upload */}
           <div
             className={`relative border-2 border-dashed rounded-lg p-6 transition-colors ${
@@ -326,12 +342,13 @@ const ConvertToPDFTool: React.FC = () => {
                   type="file"
                   className="sr-only"
                   multiple
-                  accept=".jpg,.jpeg,.png,.gif,.bmp,.tiff,.webp,.txt,.html,.csv,.docx"
+                  disabled={isProcessing}
+                  accept=".jpg,.jpeg,.png,.gif,.bmp,.webp,.txt,.html,.htm,.csv,.docx"
                   onChange={handleFileInputChange}
                 />
               </div>
               <p className="text-xs text-gray-500 dark:text-gray-400">
-                Images (JPG, PNG, GIF, etc.), text files (TXT, HTML, CSV), and documents (DOCX)
+                JPG, PNG, GIF, BMP, WebP, TXT, HTML, CSV, and DOCX. HTML and DOCX are converted as plain text.
               </p>
             </div>
           </div>
@@ -442,6 +459,7 @@ const ConvertToPDFTool: React.FC = () => {
                     return (
                       <button
                         key={tab.id}
+                        aria-pressed={activeTab === tab.id}
                         onClick={() => setActiveTab(tab.id as any)}
                         className={`py-4 px-1 border-b-2 font-medium text-sm ${
                           activeTab === tab.id
@@ -556,80 +574,41 @@ const ConvertToPDFTool: React.FC = () => {
                 )}
 
                 {activeTab === 'images' && (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        Quality: {options.imageSettings.quality}%
-                      </label>
-                      <input
-                        type="range"
-                        min="50"
-                        max="100"
-                        value={options.imageSettings.quality}
-                        onChange={(e) => setOptions({
-                          ...options,
-                          imageSettings: { ...options.imageSettings, quality: parseInt(e.target.value) }
-                        })}
-                        className="w-full"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        DPI: {options.imageSettings.dpi}
-                      </label>
-                      <input
-                        type="range"
-                        min="72"
-                        max="600"
-                        step="1"
-                        value={options.imageSettings.dpi}
-                        onChange={(e) => setOptions({
-                          ...options,
-                          imageSettings: { ...options.imageSettings, dpi: parseInt(e.target.value) }
-                        })}
-                        className="w-full"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        Compression
-                      </label>
-                      <select
-                        value={options.imageSettings.compression}
-                        onChange={(e) => setOptions({
-                          ...options,
-                          imageSettings: { ...options.imageSettings, compression: e.target.value as any }
-                        })}
-                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
-                      >
-                        <option value="auto">Auto</option>
-                        <option value="maximum">Maximum</option>
-                        <option value="high">High</option>
-                        <option value="medium">Medium</option>
-                        <option value="low">Low</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        Resize Mode
-                      </label>
+                  <div className="space-y-4">
+                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                      Image placement
                       <select
                         value={options.imageSettings.resizeMode}
                         onChange={(e) => setOptions({
                           ...options,
-                          imageSettings: { ...options.imageSettings, resizeMode: e.target.value as any }
+                          imageSettings: { ...options.imageSettings, resizeMode: e.target.value as ConvertOptions['imageSettings']['resizeMode'] }
                         })}
-                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
+                        className="mt-2 w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
                       >
-                        <option value="fit">Fit to page</option>
-                        <option value="fill">Fill page</option>
+                        <option value="fit">Fit inside margins</option>
+                        <option value="fill">Fill and crop to margins</option>
                         <option value="stretch">Stretch to fit</option>
-                        <option value="original">Original size</option>
+                        <option value="original">Original size (shrink to fit)</option>
                       </select>
-                    </div>
+                    </label>
+                    {options.imageSettings.resizeMode === 'original' && (
+                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                        Original size DPI: {options.imageSettings.dpi}
+                        <input
+                          type="range"
+                          min="72"
+                          max="600"
+                          step="1"
+                          value={options.imageSettings.dpi}
+                          onChange={(e) => setOptions({
+                            ...options,
+                            imageSettings: { ...options.imageSettings, dpi: Number(e.target.value) }
+                          })}
+                          className="mt-2 w-full"
+                        />
+                      </label>
+                    )}
+                    <p className="text-sm text-gray-600 dark:text-gray-400">Images are embedded losslessly after decoding. Animated images become a single still image.</p>
                   </div>
                 )}
 
@@ -690,7 +669,7 @@ const ConvertToPDFTool: React.FC = () => {
 
                     <div>
                       <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        Text Encoding
+                        Text File Encoding
                       </label>
                       <select
                         value={options.textSettings.encoding}
@@ -700,9 +679,9 @@ const ConvertToPDFTool: React.FC = () => {
                         })}
                         className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
                       >
-                        <option value="auto">Auto-detect</option>
+                        <option value="auto">Auto (UTF-8, then Windows-1252)</option>
                         <option value="utf-8">UTF-8</option>
-                        <option value="latin-1">Latin-1</option>
+                        <option value="latin-1">Windows-1252</option>
                       </select>
                     </div>
                   </div>
@@ -802,7 +781,7 @@ const ConvertToPDFTool: React.FC = () => {
                   <div>Page size: {pageSizes[options.pageSize].label}</div>
                   <div>Orientation: {options.orientation}</div>
                   <div>Est. pages: {calculateEstimatedPdfPages(inputFiles)}</div>
-                  <div>Image quality: {options.imageSettings.quality}%</div>
+                  <div>Image placement: {options.imageSettings.resizeMode}</div>
                 </div>
               </div>
             </div>

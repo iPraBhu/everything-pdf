@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   ArrowLeft,
   Crop,
@@ -57,6 +57,12 @@ import InterleaveTool from '../components/tools/InterleaveTool'
 import OCRTool from '../components/tools/OCRTool'
 import SearchablePDFTool from '../components/tools/SearchablePDFTool'
 import TextExtractionTool from '../components/tools/TextExtractionTool'
+import { RemoveAnnotationsTool, RemoveBlankPagesTool } from '../components/tools/PdfCleanupTool'
+import BatchOperationsTool from '../components/tools/BatchOperationsTool'
+import ProjectSnapshotsTool from '../components/tools/ProjectSnapshotsTool'
+import { DecryptPdfTool, EncryptPdfTool, PdfPermissionsTool } from '../components/tools/PdfSecurityTool'
+import { useAppStore } from '../state/store'
+import { useJobsStore } from '../state/jobs'
 
 interface Tool {
   id: string
@@ -80,7 +86,7 @@ const tools: Tool[] = [
   { id: 'crop', name: 'Crop Pages', description: 'Trim page areas with preview-driven controls.', icon: Crop, category: 'edit', component: CropPagesTool },
   { id: 'page-numbers', name: 'Page Numbers', description: 'Stamp ordered numbering with templates and offsets.', icon: Hash, category: 'edit', component: ProfessionalPageNumbersTool },
   { id: 'headers-footers', name: 'Headers & Footers', description: 'Add repeated top and bottom metadata bands.', icon: Type, category: 'edit', component: HeadersFootersTool },
-  { id: 'watermark', name: 'Watermark', description: 'Overlay text or imagery across selected pages.', icon: Droplets, category: 'edit', component: AdvancedWatermarkTool },
+  { id: 'watermark', name: 'Watermark', description: 'Overlay text across selected pages.', icon: Droplets, category: 'edit', component: AdvancedWatermarkTool },
   { id: 'nup', name: 'N-Up Layout', description: 'Arrange many source pages onto each output sheet.', icon: Grid3x3, category: 'layout', component: NUpLayoutTool },
   { id: 'interleave', name: 'Interleave', description: 'Alternate pages from multiple documents.', icon: Layers, category: 'layout', component: InterleaveTool },
   { id: 'posterize', name: 'Posterize', description: 'Tile oversized artwork across printable sheets.', icon: Grid3x3, category: 'layout', component: PosterizeTool },
@@ -88,18 +94,18 @@ const tools: Tool[] = [
   { id: 'convert-from-pdf', name: 'Convert from PDF', description: 'Export pages to PNG, JPEG, or WebP.', icon: Image, category: 'convert', component: ConvertFromPDFTool },
   { id: 'grayscale', name: 'Grayscale', description: 'Rebuild pages with grayscale output and preview.', icon: Palette, category: 'convert', component: GrayscaleTool },
   { id: 'fill-forms', name: 'Fill Forms', description: 'Detect and populate interactive form fields.', icon: PenTool, category: 'forms', component: FillFormsTool },
-  { id: 'encrypt', name: 'Encrypt PDF', description: 'Password protection is planned once client-side support is added.', icon: Lock, category: 'security', comingSoon: true },
-  { id: 'decrypt', name: 'Decrypt PDF', description: 'Password removal is planned once client-side support is added.', icon: Unlock, category: 'security', comingSoon: true },
-  { id: 'security', name: 'Security Permissions', description: 'Advanced permission editing is planned.', icon: ShieldCheck, category: 'security', comingSoon: true },
+  { id: 'encrypt', name: 'Encrypt PDF', description: 'Protect a PDF with AES-256 and a password to open it.', icon: Lock, category: 'security', component: EncryptPdfTool },
+  { id: 'decrypt', name: 'Decrypt PDF', description: 'Use the current password to save a copy that opens without it.', icon: Unlock, category: 'security', component: DecryptPdfTool },
+  { id: 'security', name: 'Security Permissions', description: 'Update printing, editing, and copying permissions with the owner password.', icon: ShieldCheck, category: 'security', component: PdfPermissionsTool },
   { id: 'metadata', name: 'Metadata', description: 'Review and edit document metadata fields.', icon: FileText, category: 'security', component: DocumentMetadataEditor },
-  { id: 'compress', name: 'Compress PDF', description: 'Reduce weight and optimize multi-file payloads.', icon: Minimize, category: 'optimize', component: PDFCompressionTool },
+  { id: 'compress', name: 'Compress PDF', description: 'Optimize PDF structure and compare the resulting size.', icon: Minimize, category: 'optimize', component: PDFCompressionTool },
   { id: 'ocr', name: 'OCR Text Recognition', description: 'Extract text from scans with confidence overlays.', icon: Scan, category: 'ocr', component: OCRTool },
   { id: 'searchable-pdf', name: 'Searchable PDF', description: 'Add OCR text layers while preserving page appearance.', icon: Search, category: 'ocr', component: SearchablePDFTool },
   { id: 'text-extraction', name: 'Text Extraction', description: 'Extract, filter, and analyze document text.', icon: FileText, category: 'ocr', component: TextExtractionTool },
-  { id: 'annotations', name: 'Remove Annotations', description: 'Annotation cleanup is on the roadmap.', icon: MessageSquare, category: 'advanced', comingSoon: true },
-  { id: 'remove-blank', name: 'Remove Blank Pages', description: 'Automatic blank-page cleanup is planned.', icon: FileX, category: 'advanced', comingSoon: true },
-  { id: 'batch', name: 'Batch Operations', description: 'Queued multi-file pipelines are planned.', icon: Layers, category: 'advanced', comingSoon: true },
-  { id: 'project', name: 'Project Snapshots', description: 'Save and restore session state in a later release.', icon: Settings, category: 'advanced', comingSoon: true }
+  { id: 'annotations', name: 'Remove Annotations', description: 'Remove page comments, highlights, and links while keeping form fields.', icon: MessageSquare, category: 'advanced', component: RemoveAnnotationsTool },
+  { id: 'remove-blank', name: 'Remove Blank Pages', description: 'Detect and review blank pages before removing them.', icon: FileX, category: 'advanced', component: RemoveBlankPagesTool },
+  { id: 'batch', name: 'Batch Operations', description: 'Run a sequence of rotation and optimization steps on multiple PDFs.', icon: Layers, category: 'advanced', component: BatchOperationsTool },
+  { id: 'project', name: 'Project Snapshots', description: 'Save a local copy of the session PDFs and restore them later.', icon: Settings, category: 'advanced', component: ProjectSnapshotsTool }
 ]
 
 const categories = [
@@ -112,12 +118,41 @@ const categories = [
   { id: 'security', name: 'Security', icon: Shield, accent: 'Metadata and safeguards', gradient: 'from-[#8e4b3a] to-[#c17e69]' },
   { id: 'optimize', name: 'Optimize', icon: Zap, accent: 'Reduce and streamline', gradient: 'from-[#245f49] to-[#56a37f]' },
   { id: 'ocr', name: 'OCR', icon: Scan, accent: 'Extract readable text', gradient: 'from-[#245c73] to-[#6aa8c0]' },
-  { id: 'advanced', name: 'Advanced', icon: Settings, accent: 'Planned capabilities', gradient: 'from-[#50545b] to-[#8a9198]' }
+  { id: 'advanced', name: 'Advanced', icon: Settings, accent: 'Cleanup and workflows', gradient: 'from-[#50545b] to-[#8a9198]' }
 ]
+
+function WorkbenchStatus() {
+  const jobs = useJobsStore(state => state.jobs)
+  const files = useAppStore(state => state.files)
+  const setActiveFile = useAppStore(state => state.setActiveFile)
+  const [initialJobs] = useState(() => new Set(jobs.map(job => job.id)))
+  const [initialFiles] = useState(() => new Set(files.map(file => file.id)))
+  const job = jobs.filter(entry => !initialJobs.has(entry.id)).slice(-1)[0]
+  const output = files.filter(file => !initialFiles.has(file.id)).slice(-1)[0]
+  if (!job) return null
+
+  const progress = job.progress
+  const message = typeof progress === 'object' ? progress.message : undefined
+  const status = job.status === 'completed' ? 'Completed' : job.status === 'failed' ? 'Failed'
+    : job.status === 'cancelled' ? 'Cancelled' : 'Working...'
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--line)] bg-[color:var(--bg-elevated)] px-5 py-3 text-sm text-[color:var(--ink)]">
+      <div role={job.status === 'failed' ? 'alert' : 'status'}>
+        <strong>{job.name}</strong> {message || status}
+        {job.status === 'failed' && job.error && <p className="mt-1">{job.error}</p>}
+      </div>
+      {job.status === 'completed' && output && output.lastModified >= job.startTime && (
+        <Link to="/editor" onClick={() => setActiveFile(output.id)} className="btn btn-secondary">Open latest result</Link>
+      )}
+    </div>
+  )
+}
 
 export function Tools() {
   const [searchParams, setSearchParams] = useSearchParams()
-  const [selectedCategory, setSelectedCategory] = useState(searchParams.get('category') || 'all')
+  const categoryParam = searchParams.get('category')
+  const selectedCategory = categories.find(category => category.id === categoryParam)?.id ?? 'all'
+  const setSelectedCategory = (category: string) => setSearchParams(category === 'all' ? {} : { category })
   const [searchQuery, setSearchQuery] = useState('')
   const selectedTool = searchParams.get('tool')
 
@@ -136,135 +171,93 @@ export function Tools() {
 
   const handleToolClick = (tool: Tool) => {
     if (tool.comingSoon || !tool.component) return
-    setSearchParams({ tool: tool.id })
+    setSearchParams(selectedCategory !== 'all' ? { category: selectedCategory, tool: tool.id } : { tool: tool.id })
   }
 
   const handleBackToTools = () => {
-    setSearchParams({})
+    setSelectedCategory(selectedCategory)
   }
 
   if (selectedTool) {
     const tool = tools.find((entry) => entry.id === selectedTool)
-    if (tool?.component) {
+    if (tool?.component && !tool.comingSoon) {
       const ToolComponent = tool.component
       return (
         <div className="page-shell">
           <div className="card-strong overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[color:var(--line)] px-5 py-5 sm:px-7">
               <div>
-                <div className="section-label mb-2">Workbench mode</div>
-                <h1 className="text-3xl text-[color:var(--ink)]">{tool.name}</h1>
+                <p className="text-sm text-[color:var(--ink-muted)]">{tool.description}</p>
               </div>
               <button onClick={handleBackToTools} className="btn btn-secondary">
                 <ArrowLeft className="h-4 w-4" />
-                Back to tool atlas
+                Browse PDF tools
               </button>
             </div>
+            <WorkbenchStatus key={`${tool.id}-status`} />
             <div className="max-h-[calc(100vh-12rem)] overflow-auto">
-              <ToolComponent />
+              <ToolComponent key={tool.id} />
             </div>
           </div>
         </div>
       )
     }
+    return (
+      <div className="page-shell">
+        <section className="card-strong p-6 sm:p-8">
+          <h1 className="text-3xl text-[color:var(--ink)]">{tool ? tool.name : 'Tool not found'}</h1>
+          <p className="my-4 text-[color:var(--ink-muted)]">
+            {tool ? tool.description : 'This link does not match a PDF tool. Browse the catalog to find an available tool.'}
+          </p>
+          <button onClick={handleBackToTools} className="btn btn-secondary">Browse PDF tools</button>
+        </section>
+      </div>
+    )
   }
+
 
   return (
     <div className="page-shell">
-      <section className="hero-panel mb-6 p-5 sm:p-8">
-        <div className="grid gap-8 xl:grid-cols-[1.18fr_0.82fr]">
-          <div className="space-y-5">
-            <div className="section-label">Tool atlas</div>
-            <div className="max-w-3xl">
-              <h1 className="text-balance text-4xl leading-none text-[color:var(--ink)] sm:text-5xl lg:text-6xl">
-                Find the right PDF tool quickly, with clearer categories and fewer distractions.
-              </h1>
-              <p className="mt-4 max-w-2xl text-base leading-7 text-[color:var(--ink-muted)] sm:text-lg">
-                Browse by task, search by name, and open implemented tools directly. Planned items stay visible, but they are clearly separated from what works today.
-              </p>
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-3">
-              <div className="card p-4">
-                <div className="text-3xl font-semibold text-[color:var(--ink)]">{implementedCount}</div>
-                <div className="mt-1 text-xs uppercase tracking-[0.24em] text-[color:var(--ink-muted)]">Live tools</div>
-              </div>
-              <div className="card p-4">
-                <div className="text-3xl font-semibold text-[color:var(--ink)]">{plannedCount}</div>
-                <div className="mt-1 text-xs uppercase tracking-[0.24em] text-[color:var(--ink-muted)]">Planned lanes</div>
-              </div>
-              <div className="card p-4">
-                <div className="text-3xl font-semibold text-[color:var(--ink)]">{filteredTools.length}</div>
-                <div className="mt-1 text-xs uppercase tracking-[0.24em] text-[color:var(--ink-muted)]">Current view</div>
-              </div>
-            </div>
+      <section className="hero-panel mb-5 p-5 sm:p-7">
+        <div className="grid items-end gap-4 md:grid-cols-2">
+          <div>
+            <h1 className="text-4xl text-[color:var(--ink)]">PDF tools</h1>
+            <p className="mt-2 text-sm text-[color:var(--ink-muted)]">{implementedCount} available{plannedCount > 0 && ` / ${plannedCount} planned`}</p>
           </div>
-
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-1">
-              <div className="card p-5">
-                <div className={`mb-4 inline-flex rounded-full bg-gradient-to-r ${activeCategory.gradient} px-3 py-1 text-[0.68rem] font-semibold uppercase tracking-[0.24em] text-white`}>
-                  Active category
-                </div>
-                <h2 className="mb-2 text-2xl text-[color:var(--ink)]">{activeCategory.name}</h2>
-                <p className="text-sm leading-6 text-[color:var(--ink-muted)]">{activeCategory.accent}</p>
-            </div>
-            <div className="card p-5">
-              <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-[color:var(--ink)]">
-                <Search className="h-4 w-4 text-[color:var(--accent)]" />
-                Search the workshop
-              </div>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(event) => setSearchQuery(event.target.value)}
-                placeholder="Try OCR, merge, crop, metadata…"
-                className="input"
-              />
-            </div>
-          </div>
+          <label className="block text-sm font-semibold text-[color:var(--ink)]">
+            Search tools
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="Try OCR, merge, or crop"
+              className="input mt-2"
+            />
+          </label>
         </div>
       </section>
 
-      <section className="grid gap-6 xl:grid-cols-[290px_minmax(0,1fr)]">
-        <aside className="space-y-3 xl:sticky xl:top-6 xl:self-start">
-          {categories.map((category) => {
-            const Icon = category.icon
-            const active = selectedCategory === category.id
-            const count = category.id === 'all'
-              ? tools.length
-              : tools.filter((tool) => tool.category === category.id).length
-
-            return (
-                  <button
-                    key={category.id}
-                    onClick={() => setSelectedCategory(category.id)}
-                    className={`tool-tile w-full ${active ? 'border-[color:var(--accent-2)] ring-2 ring-[rgba(13,102,98,0.12)]' : ''}`}
-                  >
-                <div className="flex items-start gap-4">
-                  <div className={`flex h-12 w-12 items-center justify-center rounded-[16px] bg-gradient-to-r ${category.gradient} text-white shadow-lg`}>
-                    <Icon className="h-5 w-5" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-3">
-                      <h2 className="text-lg text-[color:var(--ink)]">{category.name}</h2>
-                      <span className="pill shrink-0">{count}</span>
-                    </div>
-                    <p className="mt-1 text-sm leading-6 text-[color:var(--ink-muted)]">{category.accent}</p>
-                  </div>
-                </div>
-              </button>
-            )
-          })}
-        </aside>
+      <section>
+        <div role="group" aria-label="Tool categories" className="mb-5 flex flex-wrap gap-2">
+          {categories.map(category => (
+            <button
+              key={category.id}
+              onClick={() => setSelectedCategory(category.id)}
+              aria-pressed={selectedCategory === category.id}
+              className={`btn ${selectedCategory === category.id ? 'btn-primary' : 'btn-secondary'}`}
+            >
+              {category.name}
+            </button>
+          ))}
+        </div>
 
         <div className="space-y-4">
           <div className="card-strong p-5">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <div className="section-label mb-2">Current lane</div>
                 <h2 className="text-3xl text-[color:var(--ink)]">{activeCategory.name}</h2>
               </div>
-              <div className="pill">{filteredTools.filter((tool) => tool.component && !tool.comingSoon).length} ready now</div>
+              <div role="status" className="pill">{filteredTools.filter((tool) => tool.component && !tool.comingSoon).length} ready now</div>
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2 2xl:grid-cols-3">
@@ -310,10 +303,11 @@ export function Tools() {
                 <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-[rgba(212,93,66,0.12)] text-[color:var(--accent)]">
                   <Search className="h-6 w-6" />
                 </div>
-                <h3 className="text-2xl text-[color:var(--ink)]">No matches in this lane</h3>
+                <h3 className="text-2xl text-[color:var(--ink)]">No matching tools</h3>
                 <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-[color:var(--ink-muted)]">
-                  Try another category or use a broader term. The atlas only shows tools whose name or description matches your query.
+                  Try another category or a shorter search term.
                 </p>
+                <button className="btn btn-secondary mt-4" onClick={() => { setSearchQuery(''); setSelectedCategory('all') }}>Clear filters</button>
               </div>
             )}
           </div>

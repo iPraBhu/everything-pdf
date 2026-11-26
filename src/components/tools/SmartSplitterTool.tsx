@@ -3,8 +3,8 @@ import { Upload, Scissors, RefreshCw, AlertCircle, Eye, FileText, Zap, Brain, Se
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
-import type { PDFFile } from '../../state/store'
 import { globalBatchProcessor } from '../../lib/batchProcessor'
+import { splitPdfByMaxSize, type SizeLimitedPdfPart } from '../../lib/splitBySize'
 
 interface SplitMethod {
   id: string
@@ -55,14 +55,14 @@ const SPLIT_METHODS: SplitMethod[] = [
   },
   {
     id: 'content',
-    name: 'Smart Content Analysis',
-    description: 'AI-powered detection of natural break points',
+    name: 'Heading-Based Split',
+    description: 'Find chapter and numbered section headings in searchable text',
     icon: <Brain className="w-5 h-5" />
   },
   {
     id: 'bookmarks',
     name: 'Bookmark Structure',
-    description: 'Split using existing PDF bookmarks/outline',
+    description: 'Split at resolved destinations in the PDF outline',
     icon: <Eye className="w-5 h-5" />
   }
 ]
@@ -99,6 +99,9 @@ const SmartSplitterTool: React.FC = () => {
     }
   })
   const [predictedSplits, setPredictedSplits] = useState<Array<{ start: number; end: number; reason: string }>>([])
+  const [sizeSplitPlan, setSizeSplitPlan] = useState<{ file: File; maxBytes: number; parts: SizeLimitedPdfPart[] } | null>(null)
+  const [isSizeAnalyzing, setIsSizeAnalyzing] = useState(false)
+  const [sizeAnalysisError, setSizeAnalysisError] = useState('')
   
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { addFile } = useAppStore()
@@ -119,31 +122,75 @@ const SmartSplitterTool: React.FC = () => {
       const { loadPDFDocument, getPDFInfo } = await import('../../lib/pdf')
       
       const doc = await loadPDFDocument(uint8Array)
+      try {
       const info = await getPDFInfo(doc)
-      
-      // Analyze content for smart splitting
-      // Placeholder for content analysis
+      const outlineBookmarks: Array<{ title: string; page: number; level: number }> = []
+
+      const visitOutline = async (items: any[], level: number) => {
+        for (const item of items) {
+          if (item.dest) {
+            const destination = typeof item.dest === 'string' ? await doc.getDestination(item.dest) : item.dest
+            if (destination?.[0]) {
+              const pageIndex = await doc.getPageIndex(destination[0])
+              outlineBookmarks.push({ title: item.title || `Section ${outlineBookmarks.length + 1}`, page: pageIndex + 1, level })
+            }
+          }
+          if (item.items?.length) await visitOutline(item.items, level + 1)
+        }
+      }
+
+      try {
+        const outline = await doc.getOutline()
+        if (outline) await visitOutline(outline, 1)
+      } catch (error) {
+        console.warn('Unable to read PDF outline:', error)
+      }
+
+      const detectedChapters: Array<{ title: string; startPage: number }> = []
+      const detectedSections: Array<{ title: string; startPage: number }> = []
+      for (let pageNumber = 1; pageNumber <= info.pageCount; pageNumber++) {
+        const page = await doc.getPage(pageNumber)
+        const textContent = await page.getTextContent()
+        const rows = new Map<number, string[]>()
+        for (const item of textContent.items) {
+          if (!('str' in item) || !item.str.trim()) continue
+          const y = Math.round((item as any).transform?.[5] ?? 0)
+          rows.set(y, [...(rows.get(y) || []), item.str.trim()])
+        }
+        const pageLines = [...rows.entries()]
+          .sort((a, b) => b[0] - a[0])
+          .map(([, values]) => values.join(' ').trim())
+        const chapterLine = pageLines.find((line) => /^(chapter|part)\s+(\d+|[ivxlcdm]+)\b/i.test(line))
+        if (chapterLine) detectedChapters.push({ title: chapterLine, startPage: pageNumber })
+        const sectionLine = pageLines.find((line) => /^\d+(?:\.\d+)*\.?\s+\S/.test(line))
+        if (sectionLine) detectedSections.push({ title: sectionLine, startPage: pageNumber })
+      }
+
       const analysis = {
-        textDensity: 50,
-        hasImages: true,
+        textDensity: [],
         blankPages: [],
-        chapters: [],
-        bookmarks: [],
-        detectedChapters: []
+        bookmarks: outlineBookmarks,
+        detectedChapters,
+        detectedSections
       }
       
       setPreviewData({
         pageCount: info.pageCount,
         fileSize: file.size,
-        hasBookmarks: analysis.bookmarks?.length > 0,
+        hasBookmarks: analysis.bookmarks.length > 0,
         bookmarks: analysis.bookmarks || [],
         textDensity: analysis.textDensity || [],
         blankPages: analysis.blankPages || [],
-        chapters: analysis.detectedChapters || []
+        chapters: analysis.detectedChapters,
+        detectedChapters: analysis.detectedChapters,
+        detectedSections: analysis.detectedSections
       })
 
       // Generate smart split predictions
       generateSplitPredictions(analysis, info.pageCount)
+      } finally {
+        await doc.destroy()
+      }
       
     } catch (error) {
       console.error('Error analyzing PDF:', error)
@@ -154,7 +201,9 @@ const SmartSplitterTool: React.FC = () => {
         bookmarks: [],
         textDensity: [],
         blankPages: [],
-        chapters: []
+        chapters: [],
+        detectedChapters: [],
+        detectedSections: []
       })
     }
   }
@@ -164,43 +213,41 @@ const SmartSplitterTool: React.FC = () => {
     
     switch (splitOptions.method) {
       case 'content':
-        // Smart content-based splitting
-        if (analysis.detectedChapters?.length > 0) {
-          analysis.detectedChapters.forEach((chapter: any, index: number) => {
-            const nextChapter = analysis.detectedChapters[index + 1]
-            splits.push({
-              start: chapter.startPage,
-              end: nextChapter ? nextChapter.startPage - 1 : pageCount,
-              reason: `Chapter: ${chapter.title || `Chapter ${index + 1}`}`
-            })
-          })
-        } else {
-          // Fallback to blank page detection
-          let start = 1
-          analysis.blankPages?.forEach((blankPage: number) => {
-            if (blankPage > start) {
-              splits.push({
-                start,
-                end: blankPage - 1,
-                reason: 'Natural section break'
-              })
-              start = blankPage + 1
-            }
-          })
-          if (start <= pageCount) {
-            splits.push({
-              start,
-              end: pageCount,
-              reason: 'Final section'
-            })
+        const headings = [
+          ...(splitOptions.content?.detectChapters ? analysis.detectedChapters || [] : []),
+          ...(splitOptions.content?.detectSections ? analysis.detectedSections || [] : [])
+        ].sort((a: any, b: any) => a.startPage - b.startPage)
+        const uniqueHeadings = headings.filter((heading: any, index: number) =>
+          index === 0 || heading.startPage !== headings[index - 1].startPage
+        )
+        if (uniqueHeadings.length > 0) {
+          if (uniqueHeadings[0].startPage > 1) {
+            splits.push({ start: 1, end: uniqueHeadings[0].startPage - 1, reason: 'Pages before the first heading' })
           }
+          uniqueHeadings.forEach((heading: any, index: number) => {
+            const nextHeading = uniqueHeadings[index + 1]
+            splits.push({
+              start: heading.startPage,
+              end: nextHeading ? nextHeading.startPage - 1 : pageCount,
+              reason: heading.title
+            })
+          })
         }
         break
         
       case 'bookmarks':
-        if (analysis.bookmarks?.length > 0) {
-          analysis.bookmarks.forEach((bookmark: any, index: number) => {
-            const nextBookmark = analysis.bookmarks[index + 1]
+        const bookmarks = (analysis.bookmarks || [])
+          .filter((bookmark: any) => bookmark.level === splitOptions.bookmarks?.bookmarkLevel)
+          .sort((a: any, b: any) => a.page - b.page)
+        const uniqueBookmarks = bookmarks.filter((bookmark: any, index: number) =>
+          index === 0 || bookmark.page !== bookmarks[index - 1].page
+        )
+        if (uniqueBookmarks.length > 0) {
+          if (uniqueBookmarks[0].page > 1) {
+            splits.push({ start: 1, end: uniqueBookmarks[0].page - 1, reason: 'Pages before the first bookmark' })
+          }
+          uniqueBookmarks.forEach((bookmark: any, index: number) => {
+            const nextBookmark = uniqueBookmarks[index + 1]
             splits.push({
               start: bookmark.page,
               end: nextBookmark ? nextBookmark.page - 1 : pageCount,
@@ -211,16 +258,6 @@ const SmartSplitterTool: React.FC = () => {
         break
         
       case 'size':
-        const avgPageSize = analysis.averagePageSize || (selectedFile!.size / pageCount)
-        const pagesPerSplit = Math.floor((splitOptions.size!.maxFileSize * 1024 * 1024) / avgPageSize)
-        
-        for (let i = 1; i <= pageCount; i += pagesPerSplit) {
-          splits.push({
-            start: i,
-            end: Math.min(i + pagesPerSplit - 1, pageCount),
-            reason: `Size limit: ${splitOptions.size!.maxFileSize}MB`
-          })
-        }
         break
         
       case 'pages':
@@ -302,43 +339,48 @@ const SmartSplitterTool: React.FC = () => {
       const arrayBuffer = await selectedFile.arrayBuffer()
       const uint8Array = new Uint8Array(arrayBuffer)
       
-      const result = await workerManager.submitJob({
-        type: 'split',
-        file: uint8Array,
-        options: {
-          splits: predictedSplits,
-          namingPattern: splitOptions.naming,
-          onProgress: (progress: number) => {
-            updateJob(jobId, { progress: { current: progress, total: 100, message: 'Splitting...' } })
-          }
-        }
-      })
-      
-      // Add all split files to the app
-      result.files.forEach((fileData: Uint8Array, index: number) => {
+      let outputFiles: Uint8Array[]
+      if (splitOptions.method === 'size') {
+        const maxBytes = splitOptions.size!.maxFileSize * 1024 * 1024
+        const plan = sizeSplitPlan?.file === selectedFile && sizeSplitPlan.maxBytes === maxBytes
+          ? sizeSplitPlan.parts
+          : await splitPdfByMaxSize(uint8Array, previewData.pageCount, maxBytes)
+        outputFiles = plan.map((part) => part.data)
+      } else {
+        outputFiles = await Promise.all(predictedSplits.map((split) =>
+          workerManager.extractPages(
+            uint8Array,
+            Array.from({ length: split.end - split.start + 1 }, (_, index) => split.start - 1 + index)
+          )
+        ))
+      }
+
+      for (let index = 0; index < outputFiles.length; index++) {
+        const fileData = outputFiles[index]
         const split = predictedSplits[index]
         const fileName = generateFileName(selectedFile.name, index + 1, split)
-        const splitFile = new File([fileData.slice()], fileName, { type: 'application/pdf' })
-        // Convert File to PDFFile
-        splitFile.arrayBuffer().then(ab => {
-          const pdfFile: PDFFile = {
-            id: Date.now().toString() + Math.random().toString(36).substr(2, 9),
-            name: splitFile.name,
-            size: splitFile.size,
-            pageCount: 1, // Will be updated after loading
-            data: new Uint8Array(ab),
-            lastModified: splitFile.lastModified || Date.now()
-          }
-          addFile(pdfFile)
+        const pageCount = await workerManager.getPageCount(fileData)
+        if (pageCount !== split.end - split.start + 1) {
+          throw new Error(`Output ${index + 1} contains an unexpected number of pages.`)
+        }
+        addFile({
+          id: `smart-split-${jobId}-${index}`,
+          name: fileName,
+          size: fileData.byteLength,
+          pageCount,
+          data: fileData,
+          lastModified: Date.now()
         })
-      })
+        updateJob(jobId, { progress: { current: Math.round(((index + 1) / outputFiles.length) * 100), total: 100, message: 'Saving split files...' } })
+      }
       
       updateJob(jobId, {
         status: 'completed',
         progress: { current: 100, total: 100, message: 'Completed' },
+        endTime: Date.now(),
         result: {
-          splitCount: result.files.length,
-          totalSize: result.files.reduce((sum: number, file: Uint8Array) => sum + file.byteLength, 0)
+          splitCount: outputFiles.length,
+          totalSize: outputFiles.reduce((sum, file) => sum + file.byteLength, 0)
         }
       })
       
@@ -350,6 +392,7 @@ const SmartSplitterTool: React.FC = () => {
       console.error('Split failed:', error)
       updateJob(jobId, {
         status: 'failed',
+        endTime: Date.now(),
         error: error instanceof Error ? error.message : 'Unknown error'
       })
     } finally {
@@ -368,24 +411,21 @@ const SmartSplitterTool: React.FC = () => {
         namingPattern: splitOptions.naming
       },
       priority: 4,
-      onComplete: (result) => {
-        result.files.forEach((fileData: Uint8Array, index: number) => {
+      onComplete: async (result) => {
+        for (let index = 0; index < result.files.length; index++) {
+          const fileData: Uint8Array = result.files[index]
           const split = predictedSplits[index]
           const fileName = generateFileName(selectedFile.name, index + 1, split)
-          const splitFile = new File([fileData.slice()], fileName, { type: 'application/pdf' })
-          // Convert File to PDFFile
-          splitFile.arrayBuffer().then(ab => {
-            const pdfFile: PDFFile = {
-              id: Date.now().toString() + Math.random().toString(36).substr(2, 9),
-              name: splitFile.name,
-              size: splitFile.size,
-              pageCount: 1, // Will be updated after loading
-              data: new Uint8Array(ab),
-              lastModified: splitFile.lastModified || Date.now()
-            }
-            addFile(pdfFile)
+          const pageCount = await workerManager.getPageCount(fileData)
+          addFile({
+            id: `smart-batch-${Date.now()}-${index}`,
+            name: fileName,
+            size: fileData.byteLength,
+            pageCount,
+            data: fileData,
+            lastModified: Date.now()
           })
-        })
+        }
       }
     })
 
@@ -420,10 +460,50 @@ const SmartSplitterTool: React.FC = () => {
 
   // Re-run predictions when options change
   React.useEffect(() => {
-    if (previewData) {
-      generateSplitPredictions(previewData, previewData.pageCount)
+    if (!previewData || !selectedFile) {
+      setPredictedSplits([])
+      setSizeSplitPlan(null)
+      setIsSizeAnalyzing(false)
+      setSizeAnalysisError('')
+      return
     }
-  }, [splitOptions])
+
+    if (splitOptions.method === 'size') {
+      let cancelled = false
+      const maxBytes = splitOptions.size!.maxFileSize * 1024 * 1024
+      setPredictedSplits([])
+      setSizeSplitPlan(null)
+      setIsSizeAnalyzing(true)
+      setSizeAnalysisError('')
+
+      void selectedFile.arrayBuffer()
+        .then((buffer) => splitPdfByMaxSize(new Uint8Array(buffer), previewData.pageCount, maxBytes))
+        .then((parts) => {
+          if (cancelled) return
+          setSizeSplitPlan({ file: selectedFile, maxBytes, parts })
+          setPredictedSplits(parts.map((part) => ({
+            start: part.startPage,
+            end: part.endPage,
+            reason: `Measured size: ${formatFileSize(part.data.byteLength)}`
+          })))
+        })
+        .catch((error) => {
+          if (!cancelled) setSizeAnalysisError(error instanceof Error ? error.message : 'Unable to calculate size-limited splits.')
+        })
+        .finally(() => {
+          if (!cancelled) setIsSizeAnalyzing(false)
+        })
+
+      return () => {
+        cancelled = true
+      }
+    }
+
+    setSizeSplitPlan(null)
+    setIsSizeAnalyzing(false)
+    setSizeAnalysisError('')
+    generateSplitPredictions(previewData, previewData.pageCount)
+  }, [splitOptions, previewData, selectedFile])
 
   return (
     <div className="p-6">
@@ -668,6 +748,18 @@ const SmartSplitterTool: React.FC = () => {
       )}
 
       {/* Split Preview */}
+      {selectedFile && isSizeAnalyzing && (
+        <div role="status" className="mb-4 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-900/20 dark:text-blue-200">
+          Measuring output files against the selected size limit...
+        </div>
+      )}
+
+      {selectedFile && sizeAnalysisError && (
+        <div role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-800 dark:bg-red-900/20 dark:text-red-200">
+          {sizeAnalysisError}
+        </div>
+      )}
+
       {selectedFile && predictedSplits.length > 0 && (
         <div className="mb-6">
           <h3 className="text-lg font-medium mb-4 text-gray-900 dark:text-gray-100">
@@ -699,7 +791,7 @@ const SmartSplitterTool: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <button
             onClick={handleSplit}
-            disabled={isProcessing}
+            disabled={isProcessing || isSizeAnalyzing || !!sizeAnalysisError}
             className="bg-red-600 hover:bg-red-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-medium py-3 px-6 rounded-lg transition-colors flex items-center justify-center gap-2"
           >
             {isProcessing ? (
@@ -712,7 +804,7 @@ const SmartSplitterTool: React.FC = () => {
           
           <button
             onClick={addToBatch}
-            disabled={isProcessing}
+            disabled={isProcessing || isSizeAnalyzing || !!sizeAnalysisError}
             className="bg-purple-600 hover:bg-purple-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-medium py-3 px-6 rounded-lg transition-colors flex items-center justify-center gap-2"
           >
             <Zap className="w-5 h-5" />
@@ -721,7 +813,7 @@ const SmartSplitterTool: React.FC = () => {
         </div>
       )}
 
-      {selectedFile && predictedSplits.length === 0 && (
+      {selectedFile && predictedSplits.length === 0 && !isSizeAnalyzing && !sizeAnalysisError && (
         <div className="p-4 bg-yellow-50 dark:bg-yellow-900 border border-yellow-200 dark:border-yellow-700 rounded-lg">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-5 h-5 text-yellow-600" />

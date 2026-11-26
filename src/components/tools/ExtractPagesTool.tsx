@@ -263,7 +263,7 @@ const ExtractPagesTool: React.FC = () => {
             id: `extract-page-${pageIndex}-${Date.now()}`,
             name: fileName,
             size: blob.size,
-            pageCount: 1,
+            pageCount: await workerManager.getPageCount(result),
             data: new Uint8Array(await blob.arrayBuffer()),
             lastModified: Date.now()
           })
@@ -296,7 +296,7 @@ const ExtractPagesTool: React.FC = () => {
           id: `extract-${Date.now()}`,
           name: fileName,
           size: blob.size,
-          pageCount: pagesToExtract.length,
+          pageCount: await workerManager.getPageCount(result),
           data: new Uint8Array(await blob.arrayBuffer()),
           lastModified: Date.now()
         })

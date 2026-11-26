@@ -1,13 +1,9 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react'
-import * as pdfjsLib from 'pdfjs-dist'
-import { PDFDocumentProxy } from 'pdfjs-dist'
+import React, { useEffect, useRef, useState } from 'react'
+import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import { ZoomIn, ZoomOut, RotateCw, ChevronLeft, ChevronRight, Download, Maximize2 } from 'lucide-react'
 import { useAppStore } from '../state/store'
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.mjs',
-  import.meta.url
-).toString()
+import { loadPDFDocument } from '../lib/pdf'
 
 interface PDFViewerProps {
   file?: File
@@ -15,12 +11,6 @@ interface PDFViewerProps {
   showControls?: boolean
   onPageChange?: (page: number) => void
   onZoomChange?: (zoom: number) => void
-}
-
-interface PageRenderInfo {
-  pageNum: number
-  canvas: HTMLCanvasElement
-  rendered: boolean
 }
 
 export const PDFViewer: React.FC<PDFViewerProps> = ({
@@ -32,109 +22,84 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null)
   const canvasContainerRef = useRef<HTMLDivElement>(null)
-  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
-  const [totalPages, setTotalPages] = useState(0)
+  const [loaded, setLoaded] = useState<{ file: File; document: PDFDocumentProxy } | null>(null)
   const [rotation, setRotation] = useState(0)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [_renderedPages, setRenderedPages] = useState<Map<number, PageRenderInfo>>(new Map())
+  const [failedFile, setFailedFile] = useState<File | null>(null)
+  const [renderError, setRenderError] = useState(false)
+  const pdfDoc = loaded?.file === file ? loaded?.document : undefined
+  const totalPages = pdfDoc?.numPages ?? 0
+  const { viewerZoom, viewerPage, setViewerZoom, setViewerPage } = useAppStore()
 
-  const { 
-    viewerZoom, 
-    viewerPage, 
-    setViewerZoom, 
-    setViewerPage, 
-    updateFile,
-    activeFileId
-  } = useAppStore()
-
-  const loadPDF = useCallback(async (pdfFile: File) => {
-    setLoading(true)
-    setError(null)
-    
-    try {
-      const arrayBuffer = await pdfFile.arrayBuffer()
-      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
-      
-      setPdfDoc(pdf)
-      setTotalPages(pdf.numPages)
-      setRenderedPages(new Map())
-      
-      // Update the file in the store with the correct page count
-      if (activeFileId) {
-        updateFile(activeFileId, { pageCount: pdf.numPages })
-      }
-      
-    } catch (err) {
-      console.error('Error loading PDF:', err)
-      setError('Failed to load PDF file')
-    } finally {
-      setLoading(false)
-    }
-  }, [activeFileId, updateFile])
-
-  const renderPage = useCallback(async (pageNum: number, pdfDocument: PDFDocumentProxy) => {
-    try {
-      const page = await pdfDocument.getPage(pageNum)
-      const viewport = page.getViewport({ scale: viewerZoom, rotation })
-      
-      // Create canvas
-      const canvas = document.createElement('canvas')
-      const context = canvas.getContext('2d')!
-      
-      canvas.height = viewport.height
-      canvas.width = viewport.width
-      canvas.className = 'border border-gray-200 dark:border-gray-700 shadow-lg mx-auto block'
-      
-      // Render page
-      const renderContext = {
-        canvasContext: context,
-        viewport: viewport,
-        canvas,
-      }
-      
-      await page.render(renderContext).promise
-      
-      return { pageNum, canvas, rendered: true }
-    } catch (err) {
-      console.error(`Error rendering page ${pageNum}:`, err)
-      throw err
-    }
-  }, [viewerZoom, rotation])
-
-  const updateVisiblePages = useCallback(async () => {
-    if (!pdfDoc || !canvasContainerRef.current) return
-
-    // Clear previous renders
-    canvasContainerRef.current.innerHTML = ''
-    
-    try {
-      // For now, render only the current page
-      // TODO: Implement virtual scrolling for better performance
-      const pageInfo = await renderPage(viewerPage, pdfDoc)
-      
-      canvasContainerRef.current.appendChild(pageInfo.canvas)
-      
-      setRenderedPages(new Map([[viewerPage, pageInfo]]))
-    } catch (err) {
-      console.error('Error updating visible pages:', err)
-      setError('Failed to render PDF page')
-    }
-  }, [pdfDoc, viewerPage, renderPage])
-
-  // Load PDF when file changes
   useEffect(() => {
-    if (file) {
-      loadPDF(file)
-    }
-  }, [file, loadPDF])
+    if (!file) return
+    let cancelled = false
+    let document: PDFDocumentProxy | undefined
 
-  // Re-render when scale, rotation, or current page changes
-  useEffect(() => {
-    if (pdfDoc) {
-      updateVisiblePages()
+    const openFile = async () => {
+      setLoaded(null)
+      setFailedFile(null)
+      setRotation(0)
+      try {
+        const data = new Uint8Array(await file.arrayBuffer())
+        if (cancelled) return
+        document = await loadPDFDocument(data)
+        if (cancelled) {
+          await document.destroy()
+          return
+        }
+        if (useAppStore.getState().viewerPage > document.numPages) {
+          setViewerPage(1)
+        }
+        setLoaded({ file, document })
+      } catch (error) {
+        if (cancelled) return
+        console.error('Error loading PDF:', error)
+        setFailedFile(file)
+      }
     }
-  }, [pdfDoc, viewerPage, viewerZoom, rotation, updateVisiblePages])
+
+    void openFile()
+    return () => {
+      cancelled = true
+      if (document) void document.destroy().catch(console.error)
+    }
+  }, [file, setViewerPage])
+
+  useEffect(() => {
+    const container = canvasContainerRef.current
+    if (!pdfDoc || !container) return
+    let cancelled = false
+    let task: RenderTask | undefined
+    container.replaceChildren()
+    setRenderError(false)
+
+    const renderPage = async () => {
+      try {
+        const page = await pdfDoc.getPage(viewerPage)
+        if (cancelled) return
+        const viewport = page.getViewport({ scale: viewerZoom, rotation: (page.rotate + rotation) % 360 })
+        const canvas = document.createElement('canvas')
+        const context = canvas.getContext('2d')
+        if (!context) throw new Error('Canvas rendering is unavailable.')
+        canvas.height = viewport.height
+        canvas.width = viewport.width
+        canvas.className = 'border border-gray-200 dark:border-gray-700 shadow-lg mx-auto block'
+        task = page.render({ canvasContext: context, viewport, canvas })
+        await task.promise
+        if (!cancelled) container.replaceChildren(canvas)
+      } catch (error) {
+        if (cancelled) return
+        console.error('Error rendering PDF page:', error)
+        setRenderError(true)
+      }
+    }
+
+    void renderPage()
+    return () => {
+      cancelled = true
+      task?.cancel()
+    }
+  }, [pdfDoc, rotation, viewerPage, viewerZoom])
 
   const handleZoomIn = () => {
     const newScale = Math.min(viewerZoom * 1.25, 3)
@@ -179,7 +144,7 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
       a.href = url
       a.download = file.name
       a.click()
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     }
   }
 
@@ -204,10 +169,10 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
     )
   }
 
-  if (loading) {
+  if (!pdfDoc && failedFile !== file) {
     return (
       <div className={`flex items-center justify-center h-full bg-gray-50 dark:bg-gray-900 ${className}`}>
-        <div className="text-center">
+        <div role="status" className="text-center">
           <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto mb-2"></div>
           <div className="text-gray-600 dark:text-gray-300">Loading PDF...</div>
         </div>
@@ -215,12 +180,12 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
     )
   }
 
-  if (error) {
+  if (failedFile === file) {
     return (
       <div className={`flex items-center justify-center h-full bg-gray-50 dark:bg-gray-900 ${className}`}>
-        <div className="text-center">
+        <div role="alert" className="text-center">
           <div className="text-red-500 text-lg mb-2">Error</div>
-          <div className="text-gray-600 dark:text-gray-300">{error}</div>
+          <div className="text-gray-600 dark:text-gray-300">Could not open this PDF. Try a readable, unlocked copy.</div>
         </div>
       </div>
     )
@@ -240,10 +205,11 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
-            
+
             <div className="flex items-center space-x-1">
               <input
                 type="number"
+                aria-label="Page number"
                 value={viewerPage}
                 onChange={handlePageInput}
                 min={1}
@@ -254,7 +220,7 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
                 of {totalPages}
               </span>
             </div>
-            
+
             <button
               onClick={handleNextPage}
               disabled={viewerPage >= totalPages}
@@ -274,11 +240,11 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
             >
               <ZoomOut className="w-4 h-4" />
             </button>
-            
+
             <span className="text-sm text-gray-600 dark:text-gray-300 min-w-12 text-center">
               {Math.round(viewerZoom * 100)}%
             </span>
-            
+
             <button
               onClick={handleZoomIn}
               className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700"
@@ -297,7 +263,7 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
             >
               <RotateCw className="w-4 h-4" />
             </button>
-            
+
             <button
               onClick={handleFullscreen}
               className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700"
@@ -305,7 +271,7 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
             >
               <Maximize2 className="w-4 h-4" />
             </button>
-            
+
             <button
               onClick={handleDownload}
               className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700"
@@ -319,6 +285,11 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
 
       {/* PDF Content */}
       <div className="flex-1 overflow-auto p-4">
+        {renderError && (
+          <p role="alert" className="text-center text-sm text-red-700 dark:text-red-300">
+            This page could not be displayed. Try another page or reopen the file.
+          </p>
+        )}
         <div
           ref={canvasContainerRef}
           className="min-h-full flex flex-col items-center space-y-4"

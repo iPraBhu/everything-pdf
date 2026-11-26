@@ -7,21 +7,7 @@ import { workerManager } from '../../lib/workerManager'
 interface SearchableOptions {
   ocrLanguage: string[]
   ocrQuality: 'fast' | 'balanced' | 'best'
-  textLayerMode: 'overlay' | 'replace' | 'hybrid'
-  preserveOriginal: boolean
-  optimizeForSearch: boolean
-  createBookmarks: boolean
-  addMetadata: boolean
-  compression: {
-    enabled: boolean
-    level: number
-    optimizeImages: boolean
-  }
-  accessibility: {
-    addStructure: boolean
-    altText: boolean
-    readingOrder: boolean
-  }
+
 }
 
 interface SearchableResult {
@@ -38,12 +24,13 @@ interface SearchInfo {
   searchableWords: number
   coverage: number
   avgConfidence: number
-  bookmarksAdded: number
 }
 
 const SearchablePDFTool: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<any>(null)
   const [isDragOver, setIsDragOver] = useState(false)
+  const [exportMessage, setExportMessage] = useState('')
+  const [exportError, setExportError] = useState('')
   const [isProcessing, setIsProcessing] = useState(false)
   const [results, setResults] = useState<SearchableResult[]>([])
   const [pageTextIndex, setPageTextIndex] = useState<Array<{ pageNumber: number; text: string }>>([])
@@ -59,22 +46,8 @@ const SearchablePDFTool: React.FC = () => {
 
   const [options, setOptions] = useState<SearchableOptions>({
     ocrLanguage: ['eng'],
-    ocrQuality: 'balanced',
-    textLayerMode: 'overlay',
-    preserveOriginal: true,
-    optimizeForSearch: true,
-    createBookmarks: true,
-    addMetadata: true,
-    compression: {
-      enabled: true,
-      level: 75,
-      optimizeImages: true
-    },
-    accessibility: {
-      addStructure: true,
-      altText: false,
-      readingOrder: true
-    }
+    ocrQuality: 'balanced'
+
   })
 
   const supportedLanguages = [
@@ -84,14 +57,8 @@ const SearchablePDFTool: React.FC = () => {
     { code: 'deu', name: 'German', popular: true },
     { code: 'ita', name: 'Italian', popular: true },
     { code: 'por', name: 'Portuguese', popular: true },
-    { code: 'rus', name: 'Russian', popular: true },
-    { code: 'jpn', name: 'Japanese', popular: true },
-    { code: 'chi_sim', name: 'Chinese (Simplified)', popular: true },
-    { code: 'ara', name: 'Arabic', popular: true },
-    { code: 'hin', name: 'Hindi', popular: false },
     { code: 'nld', name: 'Dutch', popular: false },
-    { code: 'swe', name: 'Swedish', popular: false },
-    { code: 'kor', name: 'Korean', popular: false }
+    { code: 'swe', name: 'Swedish', popular: false }
   ]
 
   const handleFileSelect = async (file: File) => {
@@ -166,6 +133,8 @@ const SearchablePDFTool: React.FC = () => {
   const createSearchablePDF = async () => {
     if (!selectedFile) return
 
+    setExportMessage('')
+    setExportError('')
     setIsProcessing(true)
     setActiveTab('progress')
     const jobId = `searchable-pdf-${Date.now()}`
@@ -190,74 +159,83 @@ const SearchablePDFTool: React.FC = () => {
       const indexedText: Array<{ pageNumber: number; text: string }> = []
       const { loadPDFDocument, extractPageText } = await import('../../lib/pdf')
       const pdfDocument = await loadPDFDocument(selectedFile.data)
+      const pageCount = pdfDocument.numPages
+      const scale = { fast: 1.5, balanced: 2, best: 3 }[options.ocrQuality]
+      const pagesOcrData: any[] = new Array(pageCount).fill(null)
 
-      // Process each page
-      for (let pageIndex = 0; pageIndex < selectedFile.pageCount; pageIndex++) {
-        const pageNumber = pageIndex + 1
-        updateJob(jobId, { progress: (pageNumber / selectedFile.pageCount) * 80 })
+      try {
+        // Process each page
+        for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+          const pageNumber = pageIndex + 1
+          updateJob(jobId, { progress: (pageNumber / pageCount) * 80 })
 
-        try {
-          const sourcePage = await pdfDocument.getPage(pageNumber)
-          const existingText = await extractPageText(sourcePage)
+          try {
+            const sourcePage = await pdfDocument.getPage(pageNumber)
+            const existingText = await extractPageText(sourcePage)
 
-          // Render PDF page as image for OCR
-          const imageData = await workerManager.renderPageAsImage(
-            selectedFile.data,
-            pageIndex,
-            { scale: 2.0 } // High resolution for better OCR
-          )
-          
-          // Perform OCR to get text layer data
-          const ocrResult = await workerManager.performOCR(imageData, {
-            language: options.ocrLanguage.join('+')
-          })
-          
-          // Update progress after OCR completion
-          updateJob(jobId, { 
-            progress: (pageNumber / selectedFile.pageCount) * 85
-          })
-          
-          const hasExistingText = existingText.trim().length > 0
-          const ocrConfidence = ocrResult.confidence
-          const indexedPageText = hasExistingText ? existingText : ocrResult.text
-          const pageWords = (indexedPageText.match(/\b\w+\b/g) || []).length
-          const pageSearchableWords = Math.floor(pageWords * (ocrConfidence / 100))
-          indexedText.push({ pageNumber, text: indexedPageText })
+            const hasExistingText = existingText.trim().length > 0
+            let ocrConfidence = 100
+            let indexedPageText = existingText
+            let pageSearchableWords = 0
+            if (hasExistingText) {
+              pageSearchableWords = (existingText.match(/\b\w+\b/g) || []).length
+            } else {
+              const imageData = await workerManager.renderPageAsImage(selectedFile.data, pageIndex, { scale })
+              const ocrResult = await workerManager.performOCR(imageData, {
+                language: options.ocrLanguage.join('+')
+              })
+              pagesOcrData[pageIndex] = ocrResult
+              ocrConfidence = ocrResult.confidence
+              indexedPageText = ocrResult.text
+              pageSearchableWords = (ocrResult.words || []).filter((word: any) => word.bbox).length
+            }
 
-          const result: SearchableResult = {
-            pageNumber,
-            hasExistingText,
-            ocrConfidence: hasExistingText ? 100 : ocrConfidence,
-            textAdded: !hasExistingText,
-            searchableWords: hasExistingText ? pageWords : pageSearchableWords,
-            errors: !hasExistingText && ocrConfidence < 70 ? [`Low confidence on page ${pageNumber}`] : undefined
+            updateJob(jobId, { progress: (pageNumber / pageCount) * 85 })
+            const pageWords = (indexedPageText.match(/\b\w+\b/g) || []).length
+            indexedText.push({ pageNumber, text: indexedPageText })
+
+            const result: SearchableResult = {
+              pageNumber,
+              hasExistingText,
+              ocrConfidence: hasExistingText ? 100 : ocrConfidence,
+              textAdded: !hasExistingText && pageSearchableWords > 0,
+              searchableWords: hasExistingText ? pageWords : pageSearchableWords,
+              errors: !hasExistingText && ocrConfidence < 70 ? [`Low confidence on page ${pageNumber}`] : undefined
+            }
+
+            pageResults.push(result)
+            totalWords += pageWords
+            searchableWords += result.searchableWords
+            totalConfidence += result.ocrConfidence
+            processedPages++
+            
+          } catch (ocrError) {
+            console.error(`OCR error on page ${pageNumber}:`, ocrError)
+            
+            // Add error result
+            const errorResult: SearchableResult = {
+              pageNumber,
+              hasExistingText: false,
+              ocrConfidence: 0,
+              textAdded: false,
+              searchableWords: 0,
+              errors: [`OCR failed: ${ocrError instanceof Error ? ocrError.message : 'Unknown error'}`]
+            }
+            
+            pageResults.push(errorResult)
+            processedPages++
           }
 
-          pageResults.push(result)
-          totalWords += pageWords
-          searchableWords += result.searchableWords
-          totalConfidence += result.ocrConfidence
-          processedPages++
-          
-        } catch (ocrError) {
-          console.error(`OCR error on page ${pageNumber}:`, ocrError)
-          
-          // Add error result
-          const errorResult: SearchableResult = {
-            pageNumber,
-            hasExistingText: false,
-            ocrConfidence: 0,
-            textAdded: false,
-            searchableWords: 0,
-            errors: [`OCR failed: ${ocrError instanceof Error ? ocrError.message : 'Unknown error'}`]
-          }
-          
-          pageResults.push(errorResult)
-          processedPages++
+          // Small delay to prevent overwhelming the system
+          await new Promise(resolve => setTimeout(resolve, 100))
         }
+      } finally {
+        await pdfDocument.destroy()
+      }
 
-        // Small delay to prevent overwhelming the system
-        await new Promise(resolve => setTimeout(resolve, 100))
+      const failedPage = pageResults.find(result => result.errors?.some(error => error.startsWith('OCR failed:')))
+      if (failedPage) {
+        throw new Error(failedPage.errors?.[0] || `OCR failed on page ${failedPage.pageNumber}.`)
       }
 
       setResults(pageResults)
@@ -268,17 +246,21 @@ const SearchablePDFTool: React.FC = () => {
         totalWords,
         searchableWords,
         coverage: totalWords > 0 ? (searchableWords / totalWords) * 100 : 0,
-        avgConfidence: processedPages > 0 ? totalConfidence / processedPages : 0,
-        bookmarksAdded: options.createBookmarks ? Math.floor(selectedFile.pageCount / 5) : 0
+        avgConfidence: processedPages > 0 ? totalConfidence / processedPages : 0
       }
 
       setSearchInfo(finalSearchInfo)
 
       updateJob(jobId, { progress: 90 })
 
-      const searchablePdfData = await workerManager.createSearchablePDF(selectedFile.data, {
-        ocrLanguage: options.ocrLanguage
-      })
+      if (!pageResults.some(result => result.textAdded)) {
+        setExportMessage('No new text was added. The pages already have text or OCR found no text to add.')
+        updateJob(jobId, { status: 'completed', progress: 100, endTime: Date.now() })
+        setActiveTab('results')
+        return
+      }
+
+      const searchablePdfData = await workerManager.addInvisibleText(selectedFile.data, pagesOcrData, scale)
       
       const outputFileName = selectedFile.name.replace(/\.pdf$/i, '_searchable.pdf')
       const searchablePdfBuffer = searchablePdfData.buffer.slice(
@@ -293,7 +275,7 @@ const SearchablePDFTool: React.FC = () => {
         type: 'application/pdf',
         lastModified: Date.now(),
         file: new File([searchablePdfBuffer], outputFileName, { type: 'application/pdf' }),
-        pageCount: selectedFile.pageCount,
+        pageCount,
         data: searchablePdfData
       } as any
       
@@ -314,6 +296,8 @@ const SearchablePDFTool: React.FC = () => {
 
     } catch (error) {
       console.error('Error creating searchable PDF:', error)
+      setSearchInfo(null)
+      setExportError(error instanceof Error ? error.message : 'Unable to create a searchable PDF.')
       updateJob(jobId, {
         status: 'failed',
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -358,6 +342,8 @@ const SearchablePDFTool: React.FC = () => {
 
   return (
     <div className="h-full flex flex-col">
+      {exportError && <p role="alert" className="p-4 text-sm text-red-700 dark:text-red-300">{exportError}</p>}
+      {exportMessage && <p role="status" className="p-4 text-sm">{exportMessage}</p>}
       {/* Header */}
       <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
         <div className="flex items-center justify-between">
@@ -424,7 +410,7 @@ const SearchablePDFTool: React.FC = () => {
               </p>
               <div className="mt-4 text-xs text-gray-400 text-center max-w-md">
                 <p>This tool adds an invisible OCR text layer to your PDF, making it searchable while preserving the original appearance.</p>
-                <p className="mt-2">Features: Multi-language OCR, accessibility improvements, bookmark generation</p>
+                <p className="mt-2">Adds searchable text to scanned pages while preserving their visual content.</p>
               </div>
             </div>
           </div>
@@ -446,6 +432,7 @@ const SearchablePDFTool: React.FC = () => {
                       <button
                         key={tab.id}
                         onClick={() => setActiveTab(tab.id as any)}
+                        aria-pressed={activeTab === tab.id}
                         className={`py-4 px-1 border-b-2 font-medium text-sm flex items-center ${
                           activeTab === tab.id
                             ? 'border-blue-500 text-blue-600 dark:text-blue-400'
@@ -490,24 +477,10 @@ const SearchablePDFTool: React.FC = () => {
                           >
                             <option value="fast">Fast (Quick processing)</option>
                             <option value="balanced">Balanced (Good speed and accuracy)</option>
-                            <option value="best">Best Quality (Slower but most accurate)</option>
+                            <option value="best">Higher resolution (slower)</option>
                           </select>
                         </div>
 
-                        <div>
-                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                            Text Layer Mode
-                          </label>
-                          <select
-                            value={options.textLayerMode}
-                            onChange={(e) => setOptions({ ...options, textLayerMode: e.target.value as any })}
-                            className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
-                          >
-                            <option value="overlay">Overlay (Add text layer over images)</option>
-                            <option value="replace">Replace (Replace images with text when possible)</option>
-                            <option value="hybrid">Hybrid (Smart combination)</option>
-                          </select>
-                        </div>
                       </div>
                     </div>
 
@@ -516,6 +489,7 @@ const SearchablePDFTool: React.FC = () => {
                       <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
                         OCR Languages
                       </h4>
+                      <p className="mb-3 text-sm text-gray-600 dark:text-gray-400">PDF text export supports the languages below. Use OCR Text Recognition for other scripts.</p>
                       <div className="space-y-4">
                         <div>
                           <h5 className="text-xs font-medium text-gray-600 dark:text-gray-400 mb-2">
@@ -571,129 +545,8 @@ const SearchablePDFTool: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Processing Options */}
-                    <div>
-                      <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-                        Processing Options
-                      </h4>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        {[
-                          { key: 'preserveOriginal', label: 'Preserve original formatting', description: 'Keep original PDF structure intact' },
-                          { key: 'optimizeForSearch', label: 'Optimize for search', description: 'Enhance text searchability' },
-                          { key: 'createBookmarks', label: 'Generate bookmarks', description: 'Auto-create navigation bookmarks' },
-                          { key: 'addMetadata', label: 'Add metadata', description: 'Include OCR processing information' }
-                        ].map(option => (
-                          <label key={option.key} className="flex items-start space-x-3">
-                            <input
-                              type="checkbox"
-                              checked={options[option.key as keyof SearchableOptions] as boolean}
-                              onChange={(e) => setOptions({ ...options, [option.key]: e.target.checked })}
-                              className="mt-1"
-                            />
-                            <div className="flex-1">
-                              <div className="text-sm font-medium text-gray-700 dark:text-gray-300">
-                                {option.label}
-                              </div>
-                              <div className="text-xs text-gray-500 dark:text-gray-400">
-                                {option.description}
-                              </div>
-                            </div>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Compression Settings */}
-                    <div>
-                      <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-                        Output Compression
-                      </h4>
-                      <div className="space-y-3">
-                        <label className="flex items-center">
-                          <input
-                            type="checkbox"
-                            checked={options.compression.enabled}
-                            onChange={(e) => setOptions({
-                              ...options,
-                              compression: { ...options.compression, enabled: e.target.checked }
-                            })}
-                            className="mr-2"
-                          />
-                          <span className="text-sm text-gray-700 dark:text-gray-300">
-                            Enable compression
-                          </span>
-                        </label>
-
-                        {options.compression.enabled && (
-                          <div className="ml-6 space-y-3">
-                            <div>
-                              <label className="block text-sm text-gray-600 dark:text-gray-400 mb-1">
-                                Compression Level: {options.compression.level}%
-                              </label>
-                              <input
-                                type="range"
-                                min="25"
-                                max="100"
-                                value={options.compression.level}
-                                onChange={(e) => setOptions({
-                                  ...options,
-                                  compression: { ...options.compression, level: parseInt(e.target.value) }
-                                })}
-                                className="w-full"
-                              />
-                            </div>
-
-                            <label className="flex items-center">
-                              <input
-                                type="checkbox"
-                                checked={options.compression.optimizeImages}
-                                onChange={(e) => setOptions({
-                                  ...options,
-                                  compression: { ...options.compression, optimizeImages: e.target.checked }
-                                })}
-                                className="mr-2"
-                              />
-                              <span className="text-sm text-gray-700 dark:text-gray-300">
-                                Optimize embedded images
-                              </span>
-                            </label>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Accessibility */}
-                    <div>
-                      <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-                        Accessibility Features
-                      </h4>
-                      <div className="space-y-3">
-                        {[
-                          { key: 'addStructure', label: 'Add document structure', description: 'Create logical reading order' },
-                          { key: 'altText', label: 'Generate alt text for images', description: 'Improve screen reader support' },
-                          { key: 'readingOrder', label: 'Optimize reading order', description: 'Ensure proper content flow' }
-                        ].map(option => (
-                          <label key={option.key} className="flex items-start space-x-3">
-                            <input
-                              type="checkbox"
-                              checked={options.accessibility[option.key as keyof typeof options.accessibility] as boolean}
-                              onChange={(e) => setOptions({
-                                ...options,
-                                accessibility: { ...options.accessibility, [option.key]: e.target.checked }
-                              })}
-                              className="mt-1"
-                            />
-                            <div className="flex-1">
-                              <div className="text-sm font-medium text-gray-700 dark:text-gray-300">
-                                {option.label}
-                              </div>
-                              <div className="text-xs text-gray-500 dark:text-gray-400">
-                                {option.description}
-                              </div>
-                            </div>
-                          </label>
-                        ))}
-                      </div>
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-100">
+                      This version preserves the original page appearance and adds an invisible OCR text layer to scanned pages. Bookmark generation, PDF compression, and accessibility tagging are unavailable.
                     </div>
                   </div>
                 )}
@@ -857,11 +710,6 @@ const SearchablePDFTool: React.FC = () => {
                               </div>
                             </div>
 
-                            {options.createBookmarks && searchInfo.bookmarksAdded > 0 && (
-                              <div className="mt-4 text-sm text-gray-600 dark:text-gray-400">
-                                <span className="font-medium">{searchInfo.bookmarksAdded}</span> bookmarks were automatically generated for easier navigation.
-                              </div>
-                            )}
                           </div>
                         )}
 
@@ -967,9 +815,7 @@ const SearchablePDFTool: React.FC = () => {
                       <div><strong>Coverage:</strong> {searchInfo.coverage.toFixed(1)}%</div>
                       <div><strong>Words:</strong> {searchInfo.searchableWords.toLocaleString()}</div>
                       <div><strong>Quality:</strong> {searchInfo.avgConfidence.toFixed(1)}%</div>
-                      {searchInfo.bookmarksAdded > 0 && (
-                        <div><strong>Bookmarks:</strong> {searchInfo.bookmarksAdded}</div>
-                      )}
+
                     </div>
                   </div>
                 </div>

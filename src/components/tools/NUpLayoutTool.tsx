@@ -3,6 +3,7 @@ import { Upload, Grid3X3, RefreshCw, AlertCircle, Eye, Download, Settings, Layou
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
+import { getNUpCell } from '../../lib/nUpLayout'
 
 interface NUpLayoutOptions {
   layout: {
@@ -12,9 +13,8 @@ interface NUpLayoutOptions {
     orientation: 'portrait' | 'landscape' | 'auto'
   }
   arrangement: {
-    pageOrder: 'horizontal' | 'vertical' | 'reverse-horizontal' | 'reverse-vertical'
+    pageOrder: 'horizontal' | 'vertical'
     startPosition: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
-    fillOrder: 'row-first' | 'column-first'
   }
   spacing: {
     margin: number // outer margin
@@ -68,7 +68,7 @@ const LAYOUT_PRESETS = {
   '9up': { rows: 3, cols: 3, name: '9-Up (3×3)', icon: '⚏⚏⚏' },
   '12up': { rows: 3, cols: 4, name: '12-Up (3×4)', icon: '⚏⚏⚏⚏' },
   '16up': { rows: 4, cols: 4, name: '16-Up (4×4)', icon: '⚏⚏⚏⚏' },
-  'booklet': { rows: 2, cols: 2, name: 'Booklet (2×2)', icon: '📖' },
+  'booklet': { rows: 1, cols: 2, name: 'Booklet (2-up)', icon: '📖' },
   'custom': { rows: 2, cols: 2, name: 'Custom Layout', icon: '⚙️' }
 }
 
@@ -102,8 +102,7 @@ const NUpLayoutTool: React.FC = () => {
     },
     arrangement: {
       pageOrder: 'horizontal',
-      startPosition: 'top-left',
-      fillOrder: 'row-first'
+      startPosition: 'top-left'
     },
     spacing: {
       margin: 10,
@@ -196,6 +195,7 @@ const NUpLayoutTool: React.FC = () => {
 
   const calculateOutputPages = () => {
     if (!totalPages) return 0
+    if (options.layout.preset === 'booklet') return Math.ceil(totalPages / 4) * 2
     const { rows, cols } = getLayoutConfig()
     const pagesPerSheet = rows * cols
     return Math.ceil(totalPages / pagesPerSheet)
@@ -204,25 +204,37 @@ const NUpLayoutTool: React.FC = () => {
   const renderLayoutPreview = () => {
     const { rows, cols } = getLayoutConfig()
     const pagesPerSheet = rows * cols
-    
+    const booklet = options.layout.preset === 'booklet'
+    const sourcePages = booklet
+      ? [Math.ceil(totalPages / 4) * 4, 1]
+      : Array.from({ length: Math.min(pagesPerSheet, totalPages) }, (_, index) => index + 1)
+    const cells = Array<number | undefined>(pagesPerSheet).fill(undefined)
+    sourcePages.forEach((page, index) => {
+      if (!page || page > totalPages) return
+      const { row, col } = getNUpCell(index, rows, cols,
+        !booklet && options.arrangement.pageOrder === 'vertical',
+        booklet ? 'top-left' : options.arrangement.startPosition)
+      cells[row * cols + col] = page
+    })
+
     return (
       <div className="w-32 h-40 border border-gray-300 dark:border-gray-600 rounded p-2 bg-white dark:bg-gray-700">
         <div 
           className="w-full h-full grid gap-1"
           style={{ gridTemplateRows: `repeat(${rows}, 1fr)`, gridTemplateColumns: `repeat(${cols}, 1fr)` }}
         >
-          {Array.from({ length: pagesPerSheet }, (_, index) => (
+          {cells.map((page, index) => (
             <div
               key={index}
               className="bg-gray-100 dark:bg-gray-600 border border-gray-300 dark:border-gray-500 rounded flex items-center justify-center text-xs font-medium text-gray-500 dark:text-gray-400"
               style={{ aspectRatio: '3/4' }}
             >
-              {index < totalPages ? index + 1 : ''}
+              {page}
             </div>
           ))}
         </div>
         <p className="text-center text-sm text-gray-600 dark:text-gray-400 mt-2">
-          {cols}×{rows} layout ({calculateOutputPages()} sheets)
+          {cols}×{rows} layout ({calculateOutputPages()} PDF pages)
         </p>
       </div>
     )
@@ -280,22 +292,27 @@ const NUpLayoutTool: React.FC = () => {
         rows: config.rows,
         cols: config.cols,
         pageOrder: options.arrangement.pageOrder,
-        spacing: options.spacing.gutterH,
+        startPosition: options.arrangement.startPosition,
         margin: options.spacing.margin,
+        gutterH: options.spacing.gutterH,
+        gutterV: options.spacing.gutterV,
+        units: options.spacing.units,
         orientation: options.layout.orientation,
         scaling: options.scaling.mode,
         customScale: options.scaling.customScale / 100,
+        maintainAspectRatio: options.scaling.maintainAspectRatio,
         border: {
           width: options.styling.borderWidth,
-          color: options.styling.borderColor,
-          style: options.styling.borderStyle
+          color: options.styling.borderColor
         },
+        borderStyle: options.styling.borderStyle,
         backgroundColor: options.styling.backgroundColor,
-        addPageNumbers: options.pageNumbers.enabled,
+        pageNumbers: options.pageNumbers,
         centerPages: options.scaling.centerInCell,
         paperSize: options.output.paperSize,
-        dpi: options.output.dpi,
-        colorSpace: options.output.colorSpace
+        customWidth: options.output.customWidth,
+        customHeight: options.output.customHeight,
+        booklet: options.layout.preset === 'booklet'
       }
 
       updateJob(jobId, { progress: 70 })
@@ -303,6 +320,7 @@ const NUpLayoutTool: React.FC = () => {
       const result = await workerManager.nUpLayout([uint8Array], nUpOptions)
       
       updateJob(jobId, { progress: 90 })
+      const outputPageCount = await workerManager.getPageCount(result)
 
       // Create new file with N-Up layout
       const layoutFileName = selectedFile.name.replace(/\.pdf$/i, `_${options.layout.preset}_layout.pdf`)
@@ -313,7 +331,7 @@ const NUpLayoutTool: React.FC = () => {
         type: 'application/pdf',
         lastModified: Date.now(),
         file: new File([new Uint8Array(result)], layoutFileName, { type: 'application/pdf' }),
-        pageCount: calculateOutputPages(),
+        pageCount: outputPageCount,
         data: result
       } as any
       
@@ -416,7 +434,7 @@ const NUpLayoutTool: React.FC = () => {
                     <p className="text-sm font-medium text-gray-900 dark:text-gray-100">{selectedFile.name}</p>
                     <p className="text-xs text-gray-500 dark:text-gray-400">
                       {(selectedFile.size / 1024 / 1024).toFixed(2)} MB
-                      {totalPages > 0 && ` • ${totalPages} pages → ${calculateOutputPages()} sheets`}
+                      {totalPages > 0 && ` • ${totalPages} pages → ${calculateOutputPages()} PDF pages`}
                     </p>
                   </div>
                   <button
@@ -519,7 +537,7 @@ const NUpLayoutTool: React.FC = () => {
                               value={options.layout.customRows}
                               onChange={(e) => setOptions(prev => ({
                                 ...prev,
-                                layout: { ...prev.layout, customRows: parseInt(e.target.value) || 2 }
+                                layout: { ...prev.layout, customRows: Math.min(10, Math.max(1, parseInt(e.target.value) || 1)) }
                               }))}
                               className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                             />
@@ -536,7 +554,7 @@ const NUpLayoutTool: React.FC = () => {
                               value={options.layout.customCols}
                               onChange={(e) => setOptions(prev => ({
                                 ...prev,
-                                layout: { ...prev.layout, customCols: parseInt(e.target.value) || 2 }
+                                layout: { ...prev.layout, customCols: Math.min(10, Math.max(1, parseInt(e.target.value) || 1)) }
                               }))}
                               className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                             />
@@ -546,67 +564,44 @@ const NUpLayoutTool: React.FC = () => {
                     )}
 
                     {/* Page Arrangement */}
-                    <div>
-                      <h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-4">Page Arrangement</h3>
-                      <div className="space-y-4">
-                        <div>
-                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                            Page Order
-                          </label>
+                    {options.layout.preset === 'booklet' ? (
+                      <p className="text-sm text-gray-600 dark:text-gray-400">
+                        Booklet arranges pages for duplex printing and folding.
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                          Page Order
                           <select
                             value={options.arrangement.pageOrder}
-                            onChange={(e) => setOptions(prev => ({
-                              ...prev,
-                              arrangement: { ...prev.arrangement, pageOrder: e.target.value as any }
-                            }))}
-                            className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                            onChange={(e) => {
+                              const pageOrder = e.target.value as NUpLayoutOptions['arrangement']['pageOrder']
+                              setOptions(prev => ({ ...prev, arrangement: { ...prev.arrangement, pageOrder } }))
+                            }}
+                            className="mt-2 w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
                           >
-                            <option value="horizontal">Left to Right, Top to Bottom</option>
-                            <option value="vertical">Top to Bottom, Left to Right</option>
-                            <option value="reverse-horizontal">Right to Left, Top to Bottom</option>
-                            <option value="reverse-vertical">Bottom to Top, Left to Right</option>
+                            <option value="horizontal">Across rows</option>
+                            <option value="vertical">Down columns</option>
                           </select>
-                        </div>
-
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                          <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                              Start Position
-                            </label>
-                            <select
-                              value={options.arrangement.startPosition}
-                              onChange={(e) => setOptions(prev => ({
-                                ...prev,
-                                arrangement: { ...prev.arrangement, startPosition: e.target.value as any }
-                              }))}
-                              className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                            >
-                              <option value="top-left">Top Left</option>
-                              <option value="top-right">Top Right</option>
-                              <option value="bottom-left">Bottom Left</option>
-                              <option value="bottom-right">Bottom Right</option>
-                            </select>
-                          </div>
-                          
-                          <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                              Fill Order
-                            </label>
-                            <select
-                              value={options.arrangement.fillOrder}
-                              onChange={(e) => setOptions(prev => ({
-                                ...prev,
-                                arrangement: { ...prev.arrangement, fillOrder: e.target.value as any }
-                              }))}
-                              className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                            >
-                              <option value="row-first">Fill Rows First</option>
-                              <option value="column-first">Fill Columns First</option>
-                            </select>
-                          </div>
-                        </div>
+                        </label>
+                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                          Start Corner
+                          <select
+                            value={options.arrangement.startPosition}
+                            onChange={(e) => {
+                              const startPosition = e.target.value as NUpLayoutOptions['arrangement']['startPosition']
+                              setOptions(prev => ({ ...prev, arrangement: { ...prev.arrangement, startPosition } }))
+                            }}
+                            className="mt-2 w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
+                          >
+                            <option value="top-left">Top Left</option>
+                            <option value="top-right">Top Right</option>
+                            <option value="bottom-left">Bottom Left</option>
+                            <option value="bottom-right">Bottom Right</option>
+                          </select>
+                        </label>
                       </div>
-                    </div>
+                    )}
 
                     {/* Spacing */}
                     <div>
@@ -624,7 +619,7 @@ const NUpLayoutTool: React.FC = () => {
                             value={options.spacing.margin}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
-                              spacing: { ...prev.spacing, margin: parseFloat(e.target.value) || 10 }
+                              spacing: { ...prev.spacing, margin: Math.max(0, Number(e.target.value) || 0) }
                             }))}
                             className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                           />
@@ -642,7 +637,7 @@ const NUpLayoutTool: React.FC = () => {
                             value={options.spacing.gutterH}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
-                              spacing: { ...prev.spacing, gutterH: parseFloat(e.target.value) || 5 }
+                              spacing: { ...prev.spacing, gutterH: Math.max(0, Number(e.target.value) || 0) }
                             }))}
                             className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                           />
@@ -660,7 +655,7 @@ const NUpLayoutTool: React.FC = () => {
                             value={options.spacing.gutterV}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
-                              spacing: { ...prev.spacing, gutterV: parseFloat(e.target.value) || 5 }
+                              spacing: { ...prev.spacing, gutterV: Math.max(0, Number(e.target.value) || 0) }
                             }))}
                             className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                           />
@@ -828,10 +823,12 @@ const NUpLayoutTool: React.FC = () => {
                     {/* Shadow Effects */}
                     <div>
                       <h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-4">Shadow Effects</h3>
+                      <p className="mb-4 text-sm text-gray-500 dark:text-gray-400">Drop shadows are unavailable in the current PDF renderer.</p>
                       <div className="space-y-4">
                         <label className="flex items-center">
                           <input
                             type="checkbox"
+                            disabled
                             checked={options.styling.shadowEnabled}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
@@ -850,6 +847,7 @@ const NUpLayoutTool: React.FC = () => {
                               </label>
                               <input
                                 type="number"
+                                disabled
                                 min="0"
                                 max="10"
                                 value={options.styling.shadowOffset}
@@ -867,6 +865,7 @@ const NUpLayoutTool: React.FC = () => {
                               </label>
                               <input
                                 type="number"
+                                disabled
                                 min="0"
                                 max="20"
                                 value={options.styling.shadowBlur}
@@ -1027,12 +1026,14 @@ const NUpLayoutTool: React.FC = () => {
                     {/* Print Quality */}
                     <div>
                       <h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-4">Print Quality</h3>
+                      <p className="mb-4 text-sm text-gray-500 dark:text-gray-400">N-Up output stays vector-based, so raster resolution and color-space conversion are unavailable.</p>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div>
                           <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
                             Resolution (DPI)
                           </label>
                           <select
+                            disabled
                             value={options.output.dpi}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
@@ -1052,6 +1053,7 @@ const NUpLayoutTool: React.FC = () => {
                             Color Space
                           </label>
                           <select
+                            disabled
                             value={options.output.colorSpace}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
@@ -1070,10 +1072,12 @@ const NUpLayoutTool: React.FC = () => {
                     {/* Print Marks */}
                     <div>
                       <h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-4">Print Marks</h3>
+                      <p className="mb-4 text-sm text-gray-500 dark:text-gray-400">Crop, registration, color, and bleed marks are unavailable.</p>
                       <div className="space-y-3">
                         <label className="flex items-center">
                           <input
                             type="checkbox"
+                            disabled
                             checked={options.advanced.cropMarks}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
@@ -1087,6 +1091,7 @@ const NUpLayoutTool: React.FC = () => {
                         <label className="flex items-center">
                           <input
                             type="checkbox"
+                            disabled
                             checked={options.advanced.registrationMarks}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
@@ -1100,6 +1105,7 @@ const NUpLayoutTool: React.FC = () => {
                         <label className="flex items-center">
                           <input
                             type="checkbox"
+                            disabled
                             checked={options.advanced.colorBars}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
@@ -1113,6 +1119,7 @@ const NUpLayoutTool: React.FC = () => {
                         <label className="flex items-center">
                           <input
                             type="checkbox"
+                            disabled
                             checked={options.advanced.printMarks}
                             onChange={(e) => setOptions(prev => ({
                               ...prev,
@@ -1131,6 +1138,7 @@ const NUpLayoutTool: React.FC = () => {
                           </label>
                           <input
                             type="number"
+                            disabled
                             min="0"
                             max="10"
                             step="0.5"
@@ -1182,16 +1190,16 @@ const NUpLayoutTool: React.FC = () => {
                 <div className="space-y-1 text-xs text-gray-600 dark:text-gray-400">
                   <div>Layout: {LAYOUT_PRESETS[options.layout.preset]?.name}</div>
                   <div>Input: {totalPages} pages</div>
-                  <div>Output: {calculateOutputPages()} sheets</div>
+                  <div>Output: {calculateOutputPages()} PDF pages</div>
                   <div>Paper: {PAPER_SIZES[options.output.paperSize]?.name}</div>
-                  <div>DPI: {options.output.dpi}</div>
+                  <div>Output: vector PDF</div>
                 </div>
               </div>
 
               <div className="p-3 bg-white dark:bg-gray-700 rounded-lg border border-gray-200 dark:border-gray-600">
                 <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Settings</h4>
                 <div className="space-y-1 text-xs text-gray-600 dark:text-gray-400">
-                  <div>Order: {options.arrangement.pageOrder.replace('-', ' ')}</div>
+                  <div>Order: {options.layout.preset === 'booklet' ? 'Booklet' : options.arrangement.pageOrder === 'vertical' ? 'Down columns' : 'Across rows'}</div>
                   <div>Scaling: {options.scaling.mode}</div>
                   <div>Margins: {options.spacing.margin}{options.spacing.units}</div>
                   {options.pageNumbers.enabled && <div>Page numbers: {options.pageNumbers.format}</div>}

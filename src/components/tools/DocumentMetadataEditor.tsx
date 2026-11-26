@@ -1,9 +1,9 @@
-import React, { useState, useRef, useCallback } from 'react'
-import { FileText, RefreshCw, AlertCircle, Zap, Info, Calendar, Tag, Save, Plus, Trash2, Edit3, BookOpen } from 'lucide-react'
+import React, { useState, useRef } from 'react'
+import { FileText, RefreshCw, AlertCircle, Info, Calendar, Tag, Save, Plus, Trash2, BookOpen } from 'lucide-react'
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
-import { globalBatchProcessor } from '../../lib/batchProcessor'
+import { PDFDocument, PDFName, PDFString, PDFHexString } from 'pdf-lib'
 
 interface DocumentMetadata {
   title: string
@@ -15,14 +15,9 @@ interface DocumentMetadata {
   creationDate: Date | null
   modificationDate: Date | null
   language: string
-  customFields: Record<string, string>
-  xmpMetadata?: {
-    [key: string]: any
-  }
   pdfInfo: {
     version: string
     pageCount: number
-    encrypted: boolean
     fileSize: number
   }
 }
@@ -33,26 +28,13 @@ interface MetadataTemplate {
   metadata: Partial<DocumentMetadata>
 }
 
-interface MetadataOptions {
-  preserveExisting: boolean
-  updateDates: boolean
-  cleanEmptyFields: boolean
-  includeCustomFields: boolean
-  templateId?: string
-}
-
 const METADATA_TEMPLATES: MetadataTemplate[] = [
   {
     name: 'Business Document',
     description: 'Professional business document template',
     metadata: {
       creator: 'Business Suite',
-      language: 'en-US',
-      customFields: {
-        'Document Type': 'Business Report',
-        'Department': '',
-        'Classification': 'Internal'
-      }
+      language: 'en-US'
     }
   },
   {
@@ -60,14 +42,7 @@ const METADATA_TEMPLATES: MetadataTemplate[] = [
     description: 'Academic research paper template',
     metadata: {
       creator: 'Academic Publisher',
-      language: 'en-US',
-      customFields: {
-        'Publication': '',
-        'DOI': '',
-        'Volume': '',
-        'Issue': '',
-        'ISSN': ''
-      }
+      language: 'en-US'
     }
   },
   {
@@ -75,13 +50,7 @@ const METADATA_TEMPLATES: MetadataTemplate[] = [
     description: 'Legal document template',
     metadata: {
       creator: 'Legal Office',
-      language: 'en-US',
-      customFields: {
-        'Case Number': '',
-        'Court': '',
-        'Attorney': '',
-        'Practice Area': ''
-      }
+      language: 'en-US'
     }
   },
   {
@@ -89,13 +58,7 @@ const METADATA_TEMPLATES: MetadataTemplate[] = [
     description: 'Marketing and promotional content',
     metadata: {
       creator: 'Marketing Department',
-      language: 'en-US',
-      customFields: {
-        'Campaign': '',
-        'Target Audience': '',
-        'Brand': '',
-        'Version': ''
-      }
+      language: 'en-US'
     }
   }
 ]
@@ -123,89 +86,72 @@ const DocumentMetadataEditor: React.FC = () => {
   const [currentMetadata, setCurrentMetadata] = useState<DocumentMetadata | null>(null)
   const [editedMetadata, setEditedMetadata] = useState<DocumentMetadata | null>(null)
   const [newKeyword, setNewKeyword] = useState('')
-  const [newCustomFieldKey, setNewCustomFieldKey] = useState('')
-  const [newCustomFieldValue, setNewCustomFieldValue] = useState('')
   const [selectedTemplate, setSelectedTemplate] = useState<string>('')
-  const [metadataOptions, setMetadataOptions] = useState<MetadataOptions>({
-    preserveExisting: true,
-    updateDates: true,
-    cleanEmptyFields: false,
-    includeCustomFields: true
-  })
-  
+  const [updateModificationDate, setUpdateModificationDate] = useState(false)
+  const [error, setError] = useState('')
+  const [savedFileName, setSavedFileName] = useState('')
+  const uploadRequest = useRef(0)
+
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { addFile } = useAppStore()
   const { addJob, updateJob } = useJobsStore()
 
-  const analyzeMetadata = useCallback(async (file: File) => {
-    setIsAnalyzing(true)
-    
-    try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
-      const { loadPDFDocument, getDocumentMetadata } = await import('../../lib/pdf')
-      
-      const doc = await loadPDFDocument(uint8Array)
-      const metadata = await getDocumentMetadata(doc)
-      
-      const documentMetadata: DocumentMetadata = {
-        title: metadata.info.Title || '',
-        author: metadata.info.Author || '',
-        subject: metadata.info.Subject || '',
-        keywords: metadata.info.Keywords ? metadata.info.Keywords.split(',').map((k: string) => k.trim()).filter((k: string) => k) : [],
-        creator: metadata.info.Creator || '',
-        producer: metadata.info.Producer || '',
-        creationDate: metadata.info.CreationDate ? new Date(metadata.info.CreationDate) : null,
-        modificationDate: metadata.info.ModDate ? new Date(metadata.info.ModDate) : null,
-        language: '', // Not available in stub
-        customFields: {},
-        xmpMetadata: {}, // Not available in stub
-        pdfInfo: {
-          version: `PDF 1.4`, // Default version since pdfInfo not available
-          pageCount: doc.numPages,
-          encrypted: false, // Simplified since loadingTask.password not available
-          fileSize: file.size
-        }
-      }
-      
-      // Custom fields can be added manually by user
-      // XMP metadata extraction would require full implementation
-      
-      setCurrentMetadata(documentMetadata)
-      setEditedMetadata({ ...documentMetadata })
-      
-    } catch (error) {
-      console.error('Metadata analysis failed:', error)
-    } finally {
-      setIsAnalyzing(false)
-    }
-  }, [])
-
   const handleFileSelect = async (file: File) => {
-    if (file.type !== 'application/pdf') {
-      alert('Please select a PDF file')
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+      setError('Choose a PDF file.')
       return
     }
 
+    const request = ++uploadRequest.current
     setSelectedFile(file)
     setCurrentMetadata(null)
     setEditedMetadata(null)
-    
-    await analyzeMetadata(file)
+    setSelectedTemplate('')
+    setUpdateModificationDate(false)
+    setSavedFileName('')
+    setError('')
+    setIsAnalyzing(true)
+
+    try {
+      const doc = await PDFDocument.load(await file.arrayBuffer(), { updateMetadata: false })
+      const language = doc.catalog.lookup(PDFName.of('Lang'))
+      const catalogVersion = doc.catalog.lookup(PDFName.of('Version'))
+      const version = catalogVersion instanceof PDFName
+        ? catalogVersion.decodeText()
+        : doc.context.header.toString().match(/^%PDF-([\d.]+)/)?.[1]
+      const documentMetadata: DocumentMetadata = {
+        title: doc.getTitle() ?? '',
+        author: doc.getAuthor() ?? '',
+        subject: doc.getSubject() ?? '',
+        keywords: doc.getKeywords()?.split(',').map(keyword => keyword.trim()).filter(Boolean) ?? [],
+        creator: doc.getCreator() ?? '',
+        producer: doc.getProducer() ?? '',
+        creationDate: doc.getCreationDate() ?? null,
+        modificationDate: doc.getModificationDate() ?? null,
+        language: language instanceof PDFString || language instanceof PDFHexString ? language.decodeText() : '',
+        pdfInfo: {
+          version: version ? `PDF ${version}` : 'Unknown',
+          pageCount: doc.getPageCount(),
+          fileSize: file.size
+        }
+      }
+      if (request !== uploadRequest.current) return
+      setCurrentMetadata(documentMetadata)
+      setEditedMetadata(documentMetadata)
+    } catch (error) {
+      if (request !== uploadRequest.current) return
+      console.error('Metadata analysis failed:', error)
+      setError('Could not read document metadata. Choose a readable, unlocked PDF.')
+    } finally {
+      if (request === uploadRequest.current) setIsAnalyzing(false)
+    }
   }
 
   const applyTemplate = (templateId: string) => {
     const template = METADATA_TEMPLATES.find(t => t.name === templateId)
     if (!template || !editedMetadata) return
     
-    setEditedMetadata(prev => ({
-      ...prev!,
-      ...template.metadata,
-      customFields: {
-        ...(metadataOptions.preserveExisting ? prev!.customFields : {}),
-        ...template.metadata.customFields
-      }
-    }))
+    setEditedMetadata(prev => ({ ...prev!, ...template.metadata }))
     setSelectedTemplate(templateId)
   }
 
@@ -231,52 +177,12 @@ const DocumentMetadataEditor: React.FC = () => {
     }))
   }
 
-  const addCustomField = () => {
-    if (!newCustomFieldKey.trim() || !editedMetadata) return
-    
-    const key = newCustomFieldKey.trim()
-    const value = newCustomFieldValue.trim()
-    
-    setEditedMetadata(prev => ({
-      ...prev!,
-      customFields: {
-        ...prev!.customFields,
-        [key]: value
-      }
-    }))
-    setNewCustomFieldKey('')
-    setNewCustomFieldValue('')
-  }
-
-  const removeCustomField = (key: string) => {
-    if (!editedMetadata) return
-    
-    setEditedMetadata(prev => {
-      const newCustomFields = { ...prev!.customFields }
-      delete newCustomFields[key]
-      return {
-        ...prev!,
-        customFields: newCustomFields
-      }
-    })
-  }
-
-  const updateCustomField = (key: string, value: string) => {
-    if (!editedMetadata) return
-    
-    setEditedMetadata(prev => ({
-      ...prev!,
-      customFields: {
-        ...prev!.customFields,
-        [key]: value
-      }
-    }))
-  }
-
   const handleSaveMetadata = async () => {
-    if (!selectedFile || !editedMetadata) return
+    if (!selectedFile || !currentMetadata || !editedMetadata) return
     
     setIsProcessing(true)
+    setError('')
+    setSavedFileName('')
     const jobId = Date.now().toString()
     
     try {
@@ -294,44 +200,17 @@ const DocumentMetadataEditor: React.FC = () => {
       const arrayBuffer = await selectedFile.arrayBuffer()
       const uint8Array = new Uint8Array(arrayBuffer)
       
-      // Clean metadata if requested
-      let finalMetadata = { ...editedMetadata }
-      if (metadataOptions.cleanEmptyFields) {
-        finalMetadata = {
-          ...finalMetadata,
-          title: finalMetadata.title.trim(),
-          author: finalMetadata.author.trim(),
-          subject: finalMetadata.subject.trim(),
-          creator: finalMetadata.creator.trim(),
-          producer: finalMetadata.producer.trim(),
-          language: finalMetadata.language.trim(),
-          keywords: finalMetadata.keywords.filter(k => k.trim()),
-          customFields: Object.fromEntries(
-            Object.entries(finalMetadata.customFields).filter(([k, v]) => k.trim() && v.trim())
-          )
-        }
+      const changes: Record<string, string | string[] | Date> = {}
+      for (const field of ['title', 'author', 'subject', 'creator', 'producer', 'language'] as const) {
+        if (editedMetadata[field] !== currentMetadata[field]) changes[field] = editedMetadata[field]
       }
-      
-      // Update dates if requested
-      if (metadataOptions.updateDates) {
-        finalMetadata.modificationDate = new Date()
-        if (!finalMetadata.creationDate) {
-          finalMetadata.creationDate = new Date()
-        }
+      if (JSON.stringify(currentMetadata.keywords) !== JSON.stringify(editedMetadata.keywords)) {
+        changes.keywords = editedMetadata.keywords
       }
-      
-      const result = await workerManager.submitJob({
-        type: 'metadata',
-        file: uint8Array,
-        options: {
-          metadata: finalMetadata,
-          metadataOptions,
-          onProgress: (progress: number) => {
-            updateJob(jobId, { progress })
-          }
-        }
-      })
-      
+      if (updateModificationDate) changes.modificationDate = new Date()
+
+      const result = await workerManager.submitJob({ type: 'metadata', file: uint8Array, metadata: changes })
+
       const outputFileName = generateMetadataFileName()
       const outputFile = new File([result], outputFileName, { type: 'application/pdf' })
       const pdfFile = {
@@ -341,65 +220,35 @@ const DocumentMetadataEditor: React.FC = () => {
         type: outputFile.type,
         lastModified: outputFile.lastModified,
         file: outputFile,
-        pageCount: currentMetadata?.pdfInfo.pageCount || 1,
+        pageCount: currentMetadata.pdfInfo.pageCount,
         data: new Uint8Array(await outputFile.arrayBuffer())
       } as any
       addFile(pdfFile)
-      
-      updateJob(jobId, {
-        status: 'completed',
-        progress: 100,
-        result: {
-          fieldsUpdated: Object.keys(finalMetadata).filter(key => 
-            key !== 'pdfInfo' && finalMetadata[key as keyof DocumentMetadata]
-          ).length,
-          customFields: Object.keys(finalMetadata.customFields).length,
-          outputSize: result.byteLength
-        }
-      })
+      const url = URL.createObjectURL(outputFile)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = outputFileName
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      setSavedFileName(outputFileName)
+
+      updateJob(jobId, { status: 'completed', progress: 100, endTime: Date.now() })
       
     } catch (error) {
       console.error('Metadata update failed:', error)
+      setError(error instanceof Error ? error.message : 'Could not save document metadata.')
       updateJob(jobId, {
         status: 'failed',
-        error: error instanceof Error ? error.message : 'Unknown error'
+        error: error instanceof Error ? error.message : 'Unknown error',
+        endTime: Date.now()
       })
     } finally {
       setIsProcessing(false)
     }
   }
 
-  const addToBatch = () => {
-    if (!selectedFile || !editedMetadata) return
-
-    globalBatchProcessor.addOperation({
-      type: 'metadata',
-      files: [selectedFile],
-      options: { 
-        metadata: editedMetadata,
-        metadataOptions 
-      },
-      priority: 2,
-      onComplete: async (result) => {
-        const outputFileName = generateMetadataFileName()
-        const outputFile = new File([result], outputFileName, { type: 'application/pdf' })
-        const pdfFile = {
-          id: Date.now().toString(),
-          name: outputFile.name,
-          size: outputFile.size,
-          type: outputFile.type,
-          lastModified: outputFile.lastModified,
-          file: outputFile,
-          pageCount: currentMetadata?.pdfInfo.pageCount || 1,
-          data: new Uint8Array(await outputFile.arrayBuffer())
-        } as any
-        addFile(pdfFile)
-      }
-    })
-  }
-
   const generateMetadataFileName = () => {
-    const baseName = selectedFile?.name.replace('.pdf', '') || 'document'
+    const baseName = selectedFile?.name.replace(/\.pdf$/i, '') || 'document'
     return `${baseName}_metadata_updated.pdf`
   }
 
@@ -442,24 +291,16 @@ const DocumentMetadataEditor: React.FC = () => {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
   }
 
-  const hasChanges = currentMetadata && editedMetadata && JSON.stringify(currentMetadata) !== JSON.stringify(editedMetadata)
+  const hasChanges = updateModificationDate || JSON.stringify(currentMetadata) !== JSON.stringify(editedMetadata)
 
   return (
     <div className="p-6">
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Document Metadata Editor</h2>
-        <div className="flex items-center gap-3">
-          {editedMetadata && hasChanges && (
-            <button
-              onClick={addToBatch}
-              className="flex items-center gap-2 px-3 py-2 text-sm bg-purple-600 text-white rounded-lg hover:bg-purple-700 transition-colors"
-            >
-              <Zap className="w-4 h-4" />
-              Add to Batch
-            </button>
-          )}
-        </div>
       </div>
+
+      {error && <p role="alert" className="mb-4 text-sm text-red-700 dark:text-red-300">{error}</p>}
+      {savedFileName && <p role="status" className="mb-4 text-sm text-green-700 dark:text-green-300">Saved {savedFileName}</p>}
 
       {/* File Upload */}
       <div
@@ -502,7 +343,7 @@ const DocumentMetadataEditor: React.FC = () => {
         <div className="mb-6 p-4 bg-gradient-to-r from-blue-50 to-green-50 dark:from-blue-900 dark:to-green-900 rounded-lg border border-blue-200 dark:border-blue-700">
           <h3 className="text-lg font-medium mb-4 text-gray-900 dark:text-gray-100">Current Document Information</h3>
           
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="text-center p-3 bg-white dark:bg-gray-800 rounded">
               <div className="text-lg font-bold text-blue-600 dark:text-blue-400">
                 {currentMetadata.pdfInfo.version}
@@ -515,13 +356,6 @@ const DocumentMetadataEditor: React.FC = () => {
                 {currentMetadata.pdfInfo.pageCount}
               </div>
               <div className="text-sm text-gray-600 dark:text-gray-400">Pages</div>
-            </div>
-            
-            <div className="text-center p-3 bg-white dark:bg-gray-800 rounded">
-              <div className="text-lg font-bold text-purple-600 dark:text-purple-400">
-                {Object.keys(currentMetadata.customFields).length}
-              </div>
-              <div className="text-sm text-gray-600 dark:text-gray-400">Custom Fields</div>
             </div>
             
             <div className="text-center p-3 bg-white dark:bg-gray-800 rounded">
@@ -552,6 +386,7 @@ const DocumentMetadataEditor: React.FC = () => {
                   </label>
                   <input
                     type="text"
+                    aria-label="Title"
                     value={editedMetadata.title}
                     onChange={(e) => setEditedMetadata(prev => ({ ...prev!, title: e.target.value }))}
                     placeholder="Document title"
@@ -565,6 +400,7 @@ const DocumentMetadataEditor: React.FC = () => {
                   </label>
                   <input
                     type="text"
+                    aria-label="Author"
                     value={editedMetadata.author}
                     onChange={(e) => setEditedMetadata(prev => ({ ...prev!, author: e.target.value }))}
                     placeholder="Document author"
@@ -577,6 +413,7 @@ const DocumentMetadataEditor: React.FC = () => {
                     Subject
                   </label>
                   <textarea
+                    aria-label="Subject"
                     value={editedMetadata.subject}
                     onChange={(e) => setEditedMetadata(prev => ({ ...prev!, subject: e.target.value }))}
                     placeholder="Document subject or description"
@@ -592,6 +429,7 @@ const DocumentMetadataEditor: React.FC = () => {
                     </label>
                     <input
                       type="text"
+                      aria-label="Creator"
                       value={editedMetadata.creator}
                       onChange={(e) => setEditedMetadata(prev => ({ ...prev!, creator: e.target.value }))}
                       placeholder="Creating application"
@@ -604,16 +442,32 @@ const DocumentMetadataEditor: React.FC = () => {
                       Language
                     </label>
                     <select
+                      aria-label="Language"
                       value={editedMetadata.language}
                       onChange={(e) => setEditedMetadata(prev => ({ ...prev!, language: e.target.value }))}
                       className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
                     >
-                      <option value="">Select language</option>
+                      <option value="">Not set</option>
+                      {editedMetadata.language && !LANGUAGE_OPTIONS.some(lang => lang.code === editedMetadata.language) && (
+                        <option value={editedMetadata.language}>{editedMetadata.language}</option>
+                      )}
                       {LANGUAGE_OPTIONS.map(lang => (
                         <option key={lang.code} value={lang.code}>{lang.name}</option>
                       ))}
                     </select>
                   </div>
+                </div>
+                <div>
+                  <label htmlFor="metadata-producer" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                    Producer
+                  </label>
+                  <input
+                    id="metadata-producer"
+                    type="text"
+                    value={editedMetadata.producer}
+                    onChange={(e) => setEditedMetadata(prev => ({ ...prev!, producer: e.target.value }))}
+                    className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                  />
                 </div>
               </div>
             </div>
@@ -693,8 +547,8 @@ const DocumentMetadataEditor: React.FC = () => {
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
-                    checked={metadataOptions.updateDates}
-                    onChange={(e) => setMetadataOptions(prev => ({ ...prev, updateDates: e.target.checked }))}
+                    checked={updateModificationDate}
+                    onChange={(e) => setUpdateModificationDate(e.target.checked)}
                     className="rounded"
                   />
                   <span className="text-sm text-gray-700 dark:text-gray-300">
@@ -705,7 +559,7 @@ const DocumentMetadataEditor: React.FC = () => {
             </div>
           </div>
 
-          {/* Templates & Custom Fields */}
+          {/* Templates */}
           <div className="lg:col-span-2 space-y-6">
             {/* Templates */}
             <div className="p-4 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700">
@@ -736,94 +590,14 @@ const DocumentMetadataEditor: React.FC = () => {
               </div>
             </div>
 
-            {/* Custom Fields */}
-            <div className="p-4 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700">
-              <h4 className="text-lg font-medium mb-4 text-gray-900 dark:text-gray-100 flex items-center gap-2">
-                <Edit3 className="w-5 h-5" />
-                Custom Fields
-              </h4>
-              
-              <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    value={newCustomFieldKey}
-                    onChange={(e) => setNewCustomFieldKey(e.target.value)}
-                    placeholder="Field name"
-                    className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
-                  />
-                  <input
-                    type="text"
-                    value={newCustomFieldValue}
-                    onChange={(e) => setNewCustomFieldValue(e.target.value)}
-                    placeholder="Field value"
-                    className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
-                  />
-                </div>
-                <button
-                  onClick={addCustomField}
-                  className="w-full py-2 bg-green-600 text-white rounded hover:bg-green-700 transition-colors flex items-center justify-center gap-2"
-                >
-                  <Plus className="w-4 h-4" />
-                  Add Custom Field
-                </button>
-                
-                <div className="space-y-2 max-h-48 overflow-y-auto">
-                  {Object.entries(editedMetadata.customFields).map(([key, value]) => (
-                    <div key={key} className="flex gap-2">
-                      <input
-                        type="text"
-                        value={key}
-                        readOnly
-                        className="flex-1 px-2 py-1 text-sm border border-gray-300 dark:border-gray-600 rounded bg-gray-50 dark:bg-gray-600 text-gray-900 dark:text-gray-100"
-                      />
-                      <input
-                        type="text"
-                        value={value}
-                        onChange={(e) => updateCustomField(key, e.target.value)}
-                        className="flex-1 px-2 py-1 text-sm border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
-                      />
-                      <button
-                        onClick={() => removeCustomField(key)}
-                        className="px-2 py-1 text-red-600 hover:bg-red-100 dark:hover:bg-red-900 rounded"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            {/* Options */}
-            <div className="p-4 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700">
-              <h4 className="text-lg font-medium mb-4 text-gray-900 dark:text-gray-100">Update Options</h4>
-              
-              <div className="space-y-3">
-                {[
-                  { key: 'preserveExisting', label: 'Preserve existing metadata when applying templates' },
-                  { key: 'cleanEmptyFields', label: 'Remove empty fields from output' },
-                  { key: 'includeCustomFields', label: 'Include custom fields in metadata' }
-                ].map(({ key, label }) => (
-                  <label key={key} className="flex items-start gap-2">
-                    <input
-                      type="checkbox"
-                      checked={metadataOptions[key as keyof MetadataOptions] as boolean}
-                      onChange={(e) => setMetadataOptions(prev => ({ ...prev, [key]: e.target.checked }))}
-                      className="rounded mt-0.5"
-                    />
-                    <span className="text-sm text-gray-700 dark:text-gray-300">{label}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
+            <p className="text-sm text-gray-600 dark:text-gray-400">This editor changes standard document properties. Custom fields and embedded XMP metadata are not edited here.</p>
           </div>
         </div>
       )}
 
       {/* Action Buttons */}
       {editedMetadata && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div>
           <button
             onClick={handleSaveMetadata}
             disabled={isProcessing || !hasChanges}
@@ -834,28 +608,21 @@ const DocumentMetadataEditor: React.FC = () => {
             ) : (
               <Save className="w-5 h-5" />
             )}
-            {isProcessing ? 'Saving...' : hasChanges ? 'Save Metadata' : 'No Changes'}
+            {isProcessing ? 'Saving...' : hasChanges ? 'Save & Download PDF' : 'No Changes'}
           </button>
           
-          <button
-            onClick={addToBatch}
-            disabled={isProcessing || !hasChanges}
-            className="bg-purple-600 hover:bg-purple-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-medium py-3 px-6 rounded-lg transition-colors flex items-center justify-center gap-2"
-          >
-            <Zap className="w-5 h-5" />
-            Add to Batch Queue
-          </button>
+
         </div>
       )}
 
       {/* Change Indicator */}
-      {hasChanges && (
+      {hasChanges && !savedFileName && (
         <div className="mt-4 p-3 bg-yellow-50 dark:bg-yellow-900 border border-yellow-200 dark:border-yellow-700 rounded-lg">
           <div className="flex items-center gap-2 text-yellow-800 dark:text-yellow-200">
             <AlertCircle className="w-5 h-5" />
             <span className="font-medium">Unsaved changes detected</span>
             <span className="text-sm">•</span>
-            <span className="text-sm">Click "Save Metadata" to apply changes</span>
+            <span className="text-sm">Save and download the PDF to apply changes</span>
           </div>
         </div>
       )}

@@ -3,6 +3,7 @@ import { Upload, Type, Download, RefreshCw, AlignLeft, AlignCenter, AlignRight, 
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
+import { renderHeaderFooterText, type HeaderFooterMetadata } from '../../lib/headerFooterText'
 
 interface HeaderFooterOptions {
   enableHeader: boolean
@@ -33,11 +34,6 @@ interface HeaderFooterOptions {
   applyToPages: 'all' | 'range' | 'odd' | 'even'
   pageRange: string
   variables: {
-    showPageNumber: boolean
-    showTotalPages: boolean
-    showDate: boolean
-    showTime: boolean
-    showFilename: boolean
     dateFormat: string
     timeFormat: string
   }
@@ -49,6 +45,8 @@ const HeadersFootersTool: React.FC = () => {
   const [isProcessing, setIsProcessing] = useState(false)
   const [totalPages, setTotalPages] = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
+  const [documentMetadata, setDocumentMetadata] = useState<HeaderFooterMetadata>({})
+  const [exportError, setExportError] = useState('')
   const [preview, setPreview] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<'header' | 'footer' | 'styling' | 'variables'>('header')
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -70,7 +68,7 @@ const HeadersFootersTool: React.FC = () => {
       right: 'Page {pageNumber} of {totalPages}'
     },
     font: {
-      family: 'Arial',
+      family: 'Helvetica',
       size: 10,
       color: '#000000',
       bold: false,
@@ -85,20 +83,12 @@ const HeadersFootersTool: React.FC = () => {
     applyToPages: 'all',
     pageRange: '1-',
     variables: {
-      showPageNumber: true,
-      showTotalPages: true,
-      showDate: true,
-      showTime: true,
-      showFilename: true,
       dateFormat: 'MM/dd/yyyy',
       timeFormat: 'HH:mm'
     }
   })
 
-  const fontFamilies = [
-    'Arial', 'Times New Roman', 'Courier New', 'Helvetica', 'Georgia', 
-    'Verdana', 'Trebuchet MS', 'Comic Sans MS', 'Impact', 'Lucida Console'
-  ]
+  const fontFamilies = ['Helvetica', 'Times Roman', 'Courier']
 
   const dateFormats = [
     'MM/dd/yyyy', 'dd/MM/yyyy', 'yyyy-MM-dd', 'MMMM dd, yyyy', 
@@ -115,7 +105,6 @@ const HeadersFootersTool: React.FC = () => {
     { key: '{date}', label: 'Date', description: 'Current date' },
     { key: '{time}', label: 'Time', description: 'Current time' },
     { key: '{filename}', label: 'Filename', description: 'PDF filename without extension' },
-    { key: '{filepath}', label: 'File Path', description: 'Complete file path' },
     { key: '{author}', label: 'Author', description: 'Document author' },
     { key: '{title}', label: 'Title', description: 'Document title' },
     { key: '{subject}', label: 'Subject', description: 'Document subject' },
@@ -130,8 +119,10 @@ const HeadersFootersTool: React.FC = () => {
 
     setSelectedFile(file)
     setPreview(null)
+    setTotalPages(0)
+    setCurrentPage(1)
+    setExportError('')
     await generatePreview(file, 1)
-    await getTotalPages(file)
   }
 
   const generatePreview = async (file: File, pageNumber: number) => {
@@ -140,23 +131,25 @@ const HeadersFootersTool: React.FC = () => {
       const uint8Array = new Uint8Array(arrayBuffer)
       const { loadPDFDocument, getPageThumbnail } = await import('../../lib/pdf')
       const doc = await loadPDFDocument(uint8Array)
-      const page = await doc.getPage(pageNumber)
-      const thumbnail = await getPageThumbnail(page, 400)
-      setPreview(thumbnail)
+      try {
+        const page = await doc.getPage(pageNumber)
+        const thumbnail = await getPageThumbnail(page, 400)
+        const { info } = await doc.getMetadata()
+        const fields = info as Record<string, unknown>
+        setDocumentMetadata({
+          author: typeof fields.Author === 'string' ? fields.Author : undefined,
+          title: typeof fields.Title === 'string' ? fields.Title : undefined,
+          subject: typeof fields.Subject === 'string' ? fields.Subject : undefined,
+          creator: typeof fields.Creator === 'string' ? fields.Creator : undefined
+        })
+        setTotalPages(doc.numPages)
+        setPreview(thumbnail)
+      } finally {
+        await doc.destroy()
+      }
     } catch (error) {
       console.error('Error generating preview:', error)
-    }
-  }
-
-  const getTotalPages = async (file: File) => {
-    try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
-      const { loadPDFDocument } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      setTotalPages(doc.numPages)
-    } catch (error) {
-      console.error('Error getting page count:', error)
+      setExportError('Could not preview this PDF. Choose a readable, unlocked file.')
     }
   }
 
@@ -195,25 +188,15 @@ const HeadersFootersTool: React.FC = () => {
     })
   }
 
-  const previewText = (text: string): string => {
-    if (!selectedFile) return text
-    
-    let preview = text
-    const now = new Date()
-    
-    preview = preview.replace(/{pageNumber}/g, currentPage.toString())
-    preview = preview.replace(/{totalPages}/g, totalPages.toString())
-    preview = preview.replace(/{filename}/g, selectedFile.name.replace(/\.pdf$/i, ''))
-    preview = preview.replace(/{filepath}/g, selectedFile.name)
-    preview = preview.replace(/{date}/g, now.toLocaleDateString())
-    preview = preview.replace(/{time}/g, now.toLocaleTimeString())
-    preview = preview.replace(/{author}/g, 'Document Author')
-    preview = preview.replace(/{title}/g, 'Document Title')
-    preview = preview.replace(/{subject}/g, 'Document Subject')
-    preview = preview.replace(/{creator}/g, 'PDF Creator')
-    
-    return preview || ' ' // Return space if empty to maintain layout
-  }
+  const previewText = (text: string) => renderHeaderFooterText(text, {
+    ...documentMetadata,
+    pageNumber: currentPage,
+    totalPages,
+    filename: selectedFile?.name.replace(/\.pdf$/i, '') || '',
+    dateFormat: options.variables.dateFormat,
+    timeFormat: options.variables.timeFormat,
+    now: new Date()
+  })
 
   const formatPageRange = (range: string): number[] => {
     const pages: number[] = []
@@ -257,6 +240,7 @@ const HeadersFootersTool: React.FC = () => {
   const handleApplyHeadersFooters = async () => {
     if (!selectedFile) return
 
+    setExportError('')
     setIsProcessing(true)
     const jobId = `headers-footers-${Date.now()}`
     
@@ -295,6 +279,11 @@ const HeadersFootersTool: React.FC = () => {
           header: options.enableHeader ? options.headerText : { left: '', center: '', right: '' },
           footer: options.enableFooter ? options.footerText : { left: '', center: '', right: '' },
           fontSize: options.font.size,
+          fontFamily: options.font.family,
+          bold: options.font.bold,
+          italic: options.font.italic,
+          dateFormat: options.variables.dateFormat,
+          timeFormat: options.variables.timeFormat,
           color: options.font.color,
           marginTop: options.positioning.headerMarginTop,
           marginBottom: options.positioning.footerMarginBottom,
@@ -332,6 +321,7 @@ const HeadersFootersTool: React.FC = () => {
 
     } catch (error) {
       console.error('Error adding headers/footers:', error)
+      setExportError(error instanceof Error ? error.message : 'Unable to apply headers and footers.')
       updateJob(jobId, {
         status: 'failed',
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -397,6 +387,7 @@ const HeadersFootersTool: React.FC = () => {
         </div>
       </div>
 
+      {exportError && <p role="alert" className="p-4 text-sm text-red-700 dark:text-red-300">{exportError}</p>}
       <div className="flex-1 flex overflow-hidden">
         {/* Main Content */}
         <div className="flex-1 overflow-auto p-6 space-y-6">
@@ -450,7 +441,8 @@ const HeadersFootersTool: React.FC = () => {
                     return (
                       <button
                         key={tab.id}
-                        onClick={() => setActiveTab(tab.id as any)}
+                        onClick={() => setActiveTab(tab.id as typeof activeTab)}
+                        aria-pressed={activeTab === tab.id}
                         className={`py-4 px-1 border-b-2 font-medium text-sm ${
                           activeTab === tab.id
                             ? 'border-green-500 text-green-600 dark:text-green-400'

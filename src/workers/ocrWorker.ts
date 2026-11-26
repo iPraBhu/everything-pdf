@@ -1,5 +1,7 @@
 import { expose } from 'comlink'
 import { createWorker, PSM, OEM } from 'tesseract.js'
+import workerUrl from 'tesseract.js/dist/worker.min.js?url'
+import coreUrl from 'tesseract.js-core/tesseract-core-lstm.wasm.js?url'
 
 export interface OCRWorkerAPI {
   performOCR: (imageData: ImageData, options: OCROptions) => Promise<OCRResult>
@@ -10,7 +12,6 @@ export interface OCRWorkerAPI {
 export interface OCROptions {
   language?: string
   pageSegMode?: PSM
-  ocrEngineMode?: OEM
 }
 
 export interface OCRResult {
@@ -48,8 +49,9 @@ class OCRWorker implements OCRWorkerAPI {
     try {
       console.log('Initializing Tesseract.js worker...')
       
-      // Use default Tesseract.js configuration to avoid CDN issues
       this.worker = await createWorker(this.currentLanguage, OEM.LSTM_ONLY, {
+        workerPath: new URL(workerUrl, self.location.origin).href,
+        corePath: new URL(coreUrl, self.location.origin).href,
         logger: (m: any) => {
           console.log('Tesseract worker:', m.status, m.progress ? `${Math.round(m.progress * 100)}%` : '')
         }
@@ -89,19 +91,26 @@ class OCRWorker implements OCRWorkerAPI {
       ctx.putImageData(imageData, 0, 0)
 
       // Perform OCR with simplified logger
-      const { data } = await this.worker.recognize(canvas)
+      const { data } = await this.worker.recognize(canvas, {}, { blocks: true })
+      const paragraphs = Array.isArray(data.blocks)
+        ? data.blocks.flatMap((block: any) => block.paragraphs || [])
+        : Array.isArray(data.paragraphs) ? data.paragraphs : []
+      const lines = paragraphs.length ? paragraphs.flatMap((paragraph: any) => paragraph.lines || [])
+        : Array.isArray(data.lines) ? data.lines : []
+      const words = lines.length ? lines.flatMap((line: any) => line.words || [])
+        : Array.isArray(data.words) ? data.words : []
 
       console.log('OCR completed successfully, text length:', data.text.length)
 
       return {
         text: data.text,
         confidence: data.confidence,
-        words: (Array.isArray(data.words) ? data.words : []).map((word: any) => ({
+        words: words.map((word: any) => ({
           text: word.text,
           confidence: word.confidence,
           bbox: word.bbox
         })),
-        lines: (Array.isArray(data.lines) ? data.lines : []).map((line: any) => ({
+        lines: lines.map((line: any) => ({
           text: line.text,
           confidence: line.confidence,
           bbox: line.bbox,
@@ -111,7 +120,7 @@ class OCRWorker implements OCRWorkerAPI {
             bbox: word.bbox
           }))
         })),
-        paragraphs: (Array.isArray(data.paragraphs) ? data.paragraphs : []).map((paragraph: any) => ({
+        paragraphs: paragraphs.map((paragraph: any) => ({
           text: paragraph.text,
           confidence: paragraph.confidence,
           bbox: paragraph.bbox
@@ -119,15 +128,7 @@ class OCRWorker implements OCRWorkerAPI {
       }
     } catch (error) {
       console.error('OCR processing failed:', error)
-      
-      // Return an error result instead of throwing
-      return {
-        text: `OCR Error: ${error instanceof Error ? error.message : 'Unknown error during OCR processing'}`,
-        confidence: 0,
-        words: [],
-        lines: [],
-        paragraphs: []
-      }
+      throw new Error(`OCR processing failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 

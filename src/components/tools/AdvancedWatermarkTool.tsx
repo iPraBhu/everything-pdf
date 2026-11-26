@@ -290,6 +290,10 @@ const AdvancedWatermarkTool: React.FC = () => {
         // Prepare watermark options for the worker
         const watermarkOptions = {
           fontSize: watermarkConfig.text?.fontSize || 24,
+          fontFamily: watermarkConfig.text?.fontFamily || 'Arial',
+          bold: watermarkConfig.text?.bold || false,
+          italic: watermarkConfig.text?.italic || false,
+          scale: watermarkConfig.style.scale,
           color: {
             r: parseInt(watermarkConfig.text?.color.slice(1, 3) || '88', 16) / 255,
             g: parseInt(watermarkConfig.text?.color.slice(3, 5) || '88', 16) / 255,
@@ -297,7 +301,12 @@ const AdvancedWatermarkTool: React.FC = () => {
           },
           opacity: watermarkConfig.style.opacity,
           rotation: watermarkConfig.style.rotation,
-          position: watermarkConfig.position.preset || 'center'
+          position: {
+            preset: watermarkConfig.position.preset || 'center',
+            x: watermarkConfig.position.x,
+            y: watermarkConfig.position.y
+          },
+          pageRange: watermarkConfig.advanced.pageRange
         }
 
         const result = await workerManager.addWatermark(
@@ -305,6 +314,7 @@ const AdvancedWatermarkTool: React.FC = () => {
           watermarkConfig.content || 'WATERMARK', 
           watermarkOptions
         )
+        const pageCount = await workerManager.getPageCount(result)
         
         // Create new file with watermark
         const watermarkedFileName = file.name.replace(/\.pdf$/i, '_watermarked.pdf')
@@ -315,7 +325,7 @@ const AdvancedWatermarkTool: React.FC = () => {
           type: 'application/pdf',
           lastModified: Date.now(),
           file: new File([new Uint8Array(result)], watermarkedFileName, { type: 'application/pdf' }),
-          pageCount: 1,
+          pageCount,
           data: result
         } as any
         

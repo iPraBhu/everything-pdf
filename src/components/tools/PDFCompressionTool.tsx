@@ -191,13 +191,7 @@ const COMPRESSION_PRESETS: CompressionPreset[] = [
 
 interface FileAnalysis {
   originalSize: number
-  estimatedSize: number
-  compressionRatio: number
-  imageCount: number
   pageCount: number
-  hasMetadata: boolean
-  hasForms: boolean
-  hasAnnotations: boolean
 }
 
 const PDFCompressionTool: React.FC = () => {
@@ -208,11 +202,7 @@ const PDFCompressionTool: React.FC = () => {
   const [activePreset, setActivePreset] = useState<string>(COMPRESSION_PRESETS[0].id)
   const [showAdvancedOptions, setShowAdvancedOptions] = useState(false)
   const [fileAnalyses, setFileAnalyses] = useState<Map<string, FileAnalysis>>(new Map())
-  const [totalSavings, setTotalSavings] = useState<{ original: number; estimated: number; savings: number }>({
-    original: 0,
-    estimated: 0,
-    savings: 0
-  })
+  const [compressionResult, setCompressionResult] = useState<{ original: number; output: number; reduction: number } | null>(null)
   
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { addFile } = useAppStore()
@@ -222,75 +212,39 @@ const PDFCompressionTool: React.FC = () => {
     try {
       const arrayBuffer = await file.arrayBuffer()
       const uint8Array = new Uint8Array(arrayBuffer)
-      const { loadPDFDocument, getPDFInfo, analyzeContent } = await import('../../lib/pdf')
+      const { loadPDFDocument, getPDFInfo } = await import('../../lib/pdf')
       
       const doc = await loadPDFDocument(uint8Array)
       const info = await getPDFInfo(doc)
-      const analysis = await analyzeContent(doc)
-      
-      // Estimate compression based on current settings
-      const imageReduction = compressionConfig.imageProcessing.downsampleImages ? 0.3 : 0.1
-      const generalReduction = compressionConfig.quality.overall
-      const metadataSize = analysis.hasImages ? file.size * 0.05 : 0
-      
-      const estimatedReduction = 1 - (generalReduction * (1 - imageReduction))
-      const estimatedSize = Math.round(file.size * (1 - estimatedReduction) + metadataSize)
-      
       return {
         originalSize: file.size,
-        estimatedSize: Math.max(estimatedSize, file.size * 0.1), // Minimum 10% of original
-        compressionRatio: Math.round((1 - estimatedSize / file.size) * 100),
-        imageCount: analysis.hasImages ? 5 : 0, // Estimated
-        pageCount: info.pageCount,
-        hasMetadata: false, // Simplified
-        hasForms: false, // Simplified
-        hasAnnotations: false // Simplified
+        pageCount: info.pageCount
       }
     } catch (error) {
       console.error('File analysis failed:', error)
-      return {
-        originalSize: file.size,
-        estimatedSize: file.size * 0.8,
-        compressionRatio: 20,
-        imageCount: 0,
-        pageCount: 0,
-        hasMetadata: false,
-        hasForms: false,
-        hasAnnotations: false
-      }
+      throw error
     }
-  }, [compressionConfig])
+  }, [])
 
   const handleFileSelect = async (files: FileList) => {
     const pdfFiles = Array.from(files).filter(file => file.type === 'application/pdf')
+    if (pdfFiles.length !== files.length) {
+      alert('Only PDF files can be added.')
+    }
+    if (pdfFiles.length === 0) return
     setSelectedFiles(prev => [...prev, ...pdfFiles])
+    setCompressionResult(null)
 
-    // Analyze each file
     const newAnalyses = new Map(fileAnalyses)
     for (const file of pdfFiles) {
-      const analysis = await analyzeFile(file)
-      newAnalyses.set(file.name, analysis)
+      try {
+        const analysis = await analyzeFile(file)
+        newAnalyses.set(file.name, analysis)
+      } catch {
+        alert(`Unable to read ${file.name} as a PDF.`)
+      }
     }
     setFileAnalyses(newAnalyses)
-    
-    // Calculate total savings
-    calculateTotalSavings(newAnalyses)
-  }
-
-  const calculateTotalSavings = (analyses: Map<string, FileAnalysis>) => {
-    let totalOriginal = 0
-    let totalEstimated = 0
-    
-    analyses.forEach(analysis => {
-      totalOriginal += analysis.originalSize
-      totalEstimated += analysis.estimatedSize
-    })
-    
-    setTotalSavings({
-      original: totalOriginal,
-      estimated: totalEstimated,
-      savings: totalOriginal > 0 ? Math.round(((totalOriginal - totalEstimated) / totalOriginal) * 100) : 0
-    })
   }
 
   const applyPreset = (presetId: string) => {
@@ -299,21 +253,7 @@ const PDFCompressionTool: React.FC = () => {
       setCompressionConfig(preset.config)
       setActivePreset(presetId)
       
-      // Re-analyze files with new settings
-      if (selectedFiles.length > 0) {
-        reanalyzeFiles()
-      }
     }
-  }
-
-  const reanalyzeFiles = async () => {
-    const newAnalyses = new Map<string, FileAnalysis>()
-    for (const file of selectedFiles) {
-      const analysis = await analyzeFile(file)
-      newAnalyses.set(file.name, analysis)
-    }
-    setFileAnalyses(newAnalyses)
-    calculateTotalSavings(newAnalyses)
   }
 
   const handleDrop = (e: React.DragEvent) => {
@@ -347,7 +287,7 @@ const PDFCompressionTool: React.FC = () => {
     const newAnalyses = new Map(fileAnalyses)
     newAnalyses.delete(fileToRemove.name)
     setFileAnalyses(newAnalyses)
-    calculateTotalSavings(newAnalyses)
+    setCompressionResult(null)
   }
 
   const handleCompress = async () => {
@@ -375,38 +315,36 @@ const PDFCompressionTool: React.FC = () => {
       const results = await workerManager.submitJob({
         type: 'compress',
         files,
-        options: {
-          config: compressionConfig,
-          onProgress: (progress: number) => {
-            updateJob(jobId, { progress })
-          }
-        }
+        options: {}
       })
       
       // Calculate actual compression results
       let totalOriginal = 0
       let totalCompressed = 0
       
-      results.forEach((fileData: Uint8Array, index: number) => {
+      for (let index = 0; index < results.length; index++) {
+        const fileData = results[index]
         const originalFile = selectedFiles[index]
         const compressedFileName = generateCompressedFileName(originalFile.name)
+        const pageCount = await workerManager.getPageCount(fileData)
         const pdfFile = {
-          id: Date.now().toString(),
+          id: `compress-${Date.now()}-${index}`,
           name: compressedFileName,
           size: fileData.byteLength,
           type: 'application/pdf',
           lastModified: Date.now(),
           file: new File([new Uint8Array(fileData)], compressedFileName, { type: 'application/pdf' }),
-          pageCount: selectedFiles.length > 0 ? 1 : 1,
+          pageCount,
           data: fileData
         } as any
         addFile(pdfFile)
         
         totalOriginal += originalFile.size
         totalCompressed += fileData.byteLength
-      })
+      }
       
       const actualReduction = Math.round(((totalOriginal - totalCompressed) / totalOriginal) * 100)
+      setCompressionResult({ original: totalOriginal, output: totalCompressed, reduction: actualReduction })
       
       updateJob(jobId, {
         status: 'completed',
@@ -415,14 +353,13 @@ const PDFCompressionTool: React.FC = () => {
           processedFiles: results.length,
           originalSize: totalOriginal,
           compressedSize: totalCompressed,
-          compressionRatio: actualReduction,
-          preset: activePreset
+          reduction: actualReduction,
+          method: 'lossless-resave'
         }
       })
       
       setSelectedFiles([])
       setFileAnalyses(new Map())
-      setTotalSavings({ original: 0, estimated: 0, savings: 0 })
       
     } catch (error) {
       console.error('Compression failed:', error)
@@ -441,36 +378,36 @@ const PDFCompressionTool: React.FC = () => {
     globalBatchProcessor.addOperation({
       type: 'compress',
       files: selectedFiles,
-      options: { config: compressionConfig },
+      options: {},
       priority: 2,
       onComplete: async (results) => {
-        results.forEach((fileData: Uint8Array, index: number) => {
+        for (let index = 0; index < results.length; index++) {
+          const fileData = results[index]
           const originalFile = selectedFiles[index]
           const compressedFileName = generateCompressedFileName(originalFile.name)
+          const pageCount = await workerManager.getPageCount(fileData)
           const pdfFile = {
-            id: Date.now().toString(),
+            id: `compress-${Date.now()}-${index}`,
             name: compressedFileName,
             size: fileData.byteLength,
             type: 'application/pdf',
             lastModified: Date.now(),
             file: new File([new Uint8Array(fileData)], compressedFileName, { type: 'application/pdf' }),
-            pageCount: 1,
+            pageCount,
             data: fileData
           } as any
           addFile(pdfFile)
-        })
+        }
       }
     })
 
     setSelectedFiles([])
     setFileAnalyses(new Map())
-    setTotalSavings({ original: 0, estimated: 0, savings: 0 })
   }
 
   const generateCompressedFileName = (originalName: string) => {
-    const baseName = originalName.replace('.pdf', '')
-    const preset = activePreset
-    return `${baseName}_compressed_${preset}.pdf`
+    const baseName = originalName.replace(/\.pdf$/i, '')
+    return `${baseName}_optimized.pdf`
   }
 
   const formatFileSize = (bytes: number): string => {
@@ -481,25 +418,11 @@ const PDFCompressionTool: React.FC = () => {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
   }
 
-  // Re-analyze when compression config changes
-  React.useEffect(() => {
-    if (selectedFiles.length > 0) {
-      reanalyzeFiles()
-    }
-  }, [compressionConfig])
-
   return (
     <div className="p-6">
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">PDF Compression</h2>
         <div className="flex items-center gap-3">
-          <button
-            onClick={() => setShowAdvancedOptions(!showAdvancedOptions)}
-            className="flex items-center gap-2 px-3 py-2 text-sm bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-200 dark:hover:bg-gray-600 transition-colors"
-          >
-            <Settings className="w-4 h-4" />
-            {showAdvancedOptions ? 'Hide' : 'Show'} Advanced
-          </button>
           {selectedFiles.length > 0 && (
             <button
               onClick={addToBatch}
@@ -524,21 +447,21 @@ const PDFCompressionTool: React.FC = () => {
             </div>
             <div className="text-center">
               <div className="text-2xl font-bold text-gray-800 dark:text-gray-200">
-                {formatFileSize(totalSavings.original)}
+                {formatFileSize(selectedFiles.reduce((total, file) => total + file.size, 0))}
               </div>
-              <div className="text-sm text-gray-600 dark:text-gray-400">Original Size</div>
+              <div className="text-sm text-gray-600 dark:text-gray-400">Input Size</div>
             </div>
             <div className="text-center">
-              <div className="text-2xl font-bold text-green-600 dark:text-green-400">
-                {formatFileSize(totalSavings.estimated)}
+              <div className="text-2xl font-bold text-gray-800 dark:text-gray-200">
+                {[...fileAnalyses.values()].reduce((total, analysis) => total + analysis.pageCount, 0)}
               </div>
-              <div className="text-sm text-gray-600 dark:text-gray-400">Estimated Size</div>
+              <div className="text-sm text-gray-600 dark:text-gray-400">Readable Pages</div>
             </div>
             <div className="text-center">
               <div className="text-2xl font-bold text-purple-600 dark:text-purple-400">
-                {totalSavings.savings}%
+                {compressionResult ? `${compressionResult.reduction}%` : 'After run'}
               </div>
-              <div className="text-sm text-gray-600 dark:text-gray-400">Size Reduction</div>
+              <div className="text-sm text-gray-600 dark:text-gray-400">Actual Size Change</div>
             </div>
           </div>
         </div>
@@ -578,36 +501,18 @@ const PDFCompressionTool: React.FC = () => {
         />
       </div>
 
-      {/* Compression Presets */}
-      <div className="mb-6">
-        <h3 className="text-lg font-medium mb-4 text-gray-900 dark:text-gray-100">Compression Presets</h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-          {COMPRESSION_PRESETS.map((preset) => (
-            <button
-              key={preset.id}
-              onClick={() => applyPreset(preset.id)}
-              className={`p-4 rounded-lg border-2 transition-all text-left ${
-                activePreset === preset.id
-                  ? 'border-blue-500 bg-blue-50 dark:bg-blue-900 transform scale-105'
-                  : 'border-gray-200 dark:border-gray-600 hover:border-gray-300 dark:hover:border-gray-500'
-              }`}
-            >
-              <div className="flex items-center gap-3 mb-2">
-                <Target className="w-5 h-5 text-blue-600" />
-                <span className="font-medium text-gray-900 dark:text-gray-100">{preset.name}</span>
-              </div>
-              <p className="text-sm text-gray-600 dark:text-gray-400 mb-2">{preset.description}</p>
-              <div className="text-xs font-medium text-green-600 dark:text-green-400">
-                Target: {preset.targetReduction} reduction
-              </div>
-            </button>
-          ))}
-        </div>
+      <div className="mb-6 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-100">
+        This performs a lossless PDF re-save using object streams. Embedded images are preserved, and the output may be larger than the input. Image quality and size-reduction presets are unavailable.
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Left Column - Settings */}
         <div className="space-y-6">
+          <div className="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-700 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
+            This version can rewrite PDF object streams without changing page content. It cannot downsample images, linearize files, or promise a smaller output.
+          </div>
+          {false && (
+          <>
           {/* Quality Settings */}
           <div className="p-4 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700">
             <h4 className="font-medium text-gray-900 dark:text-gray-100 mb-4">Quality Settings</h4>
@@ -802,6 +707,8 @@ const PDFCompressionTool: React.FC = () => {
               </div>
             </>
           )}
+          </>
+          )}
         </div>
 
         {/* Right Column - File List & Analysis */}
@@ -827,22 +734,11 @@ const PDFCompressionTool: React.FC = () => {
                         </div>
                         {analysis && (
                           <div className="text-xs text-gray-500 dark:text-gray-400 mt-1 grid grid-cols-2 gap-2">
-                            <span>{formatFileSize(analysis.originalSize)} → {formatFileSize(analysis.estimatedSize)}</span>
-                            <span className="text-green-600 dark:text-green-400">-{analysis.compressionRatio}%</span>
+                            <span>{formatFileSize(analysis.originalSize)}</span>
                             <span>{analysis.pageCount} pages</span>
-                            <span>{analysis.imageCount} images</span>
                           </div>
                         )}
                       </div>
-                      
-                      {analysis && (
-                        <div className="flex items-center gap-2 ml-4">
-                          <BarChart3 className="w-4 h-4 text-gray-400" />
-                          <span className="text-sm font-medium text-green-600 dark:text-green-400">
-                            -{analysis.compressionRatio}%
-                          </span>
-                        </div>
-                      )}
                       
                       <button
                         onClick={() => removeFile(index)}
@@ -857,41 +753,17 @@ const PDFCompressionTool: React.FC = () => {
             </div>
           )}
 
-          {/* Compression Preview */}
-          {selectedFiles.length > 0 && (
+          {/* Compression Result */}
+          {(selectedFiles.length > 0 || compressionResult) && (
             <div className="p-4 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700">
-              <h4 className="font-medium text-gray-900 dark:text-gray-100 mb-4">Compression Preview</h4>
-              
-              <div className="space-y-4">
-                <div className="flex justify-between items-center">
-                  <span className="text-sm text-gray-600 dark:text-gray-400">Current preset:</span>
-                  <span className="font-medium text-gray-900 dark:text-gray-100 capitalize">
-                    {activePreset === 'custom' ? 'Custom Settings' : COMPRESSION_PRESETS.find(p => p.id === activePreset)?.name}
-                  </span>
-                </div>
-                
-                <div className="w-full bg-gray-200 dark:bg-gray-600 rounded-full h-2">
-                  <div
-                    className="bg-gradient-to-r from-green-500 to-blue-500 h-2 rounded-full transition-all duration-300"
-                    style={{ width: `${Math.min(totalSavings.savings, 100)}%` }}
-                  ></div>
-                </div>
-                
-                <div className="grid grid-cols-2 gap-4 text-center">
-                  <div className="p-3 bg-gray-50 dark:bg-gray-700 rounded">
-                    <div className="text-lg font-bold text-gray-800 dark:text-gray-200">
-                      {formatFileSize(totalSavings.original - totalSavings.estimated)}
-                    </div>
-                    <div className="text-xs text-gray-600 dark:text-gray-400">Space Saved</div>
-                  </div>
-                  <div className="p-3 bg-gray-50 dark:bg-gray-700 rounded">
-                    <div className="text-lg font-bold text-green-600 dark:text-green-400">
-                      {totalSavings.savings}%
-                    </div>
-                    <div className="text-xs text-gray-600 dark:text-gray-400">Reduction</div>
-                  </div>
-                </div>
-              </div>
+              <h4 className="font-medium text-gray-900 dark:text-gray-100 mb-2">Actual Output</h4>
+              {compressionResult ? (
+                <p className="text-sm text-gray-600 dark:text-gray-400">
+                  {formatFileSize(compressionResult.original)} to {formatFileSize(compressionResult.output)} ({compressionResult.reduction}% size change).
+                </p>
+              ) : (
+                <p className="text-sm text-gray-600 dark:text-gray-400">The output size and actual size change will appear after processing.</p>
+              )}
             </div>
           )}
         </div>
@@ -929,7 +801,7 @@ const PDFCompressionTool: React.FC = () => {
           <div className="flex items-center gap-2">
             <AlertCircle className="w-5 h-5 text-yellow-600" />
             <span className="text-yellow-800 dark:text-yellow-200">
-              Add PDF files to start compression analysis and optimization.
+              Add PDF files to start a lossless PDF re-save.
             </span>
           </div>
         </div>

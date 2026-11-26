@@ -3,27 +3,18 @@ import { Upload, Download, RefreshCw, FileText, Copy, Eye, Filter, Search, Hash,
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
+import { downloadFile, isValidPDFFile } from '../../lib/fileUtils'
+import { loadPDFDocument } from '../../lib/pdf'
 
 interface ExtractionOptions {
-  extractionMode: 'all' | 'pages' | 'regions'
+  extractionMode: 'all' | 'pages'
   pageRange: string
-  includeHeaders: boolean
-  includeFooters: boolean
-  includeHiddenText: boolean
-  preserveFormatting: boolean
   outputFormat: 'plain' | 'markdown' | 'html' | 'structured'
   cleanupOptions: {
     removeExtraSpaces: boolean
     removeLineBreaks: boolean
     removeSpecialChars: boolean
     normalizeWhitespace: boolean
-  }
-  textFiltering: {
-    minWordLength: number
-    maxWordLength: number
-    excludeNumbers: boolean
-    excludeSymbols: boolean
-    customPatterns: string[]
   }
 }
 
@@ -33,13 +24,6 @@ interface ExtractedText {
   wordCount: number
   characterCount: number
   confidence?: number
-  metadata: {
-    fontSize: number[]
-    fontNames: string[]
-    hasImages: boolean
-    hasHeaders: boolean
-    hasFooters: boolean
-  }
 }
 
 interface TextStatistics {
@@ -49,13 +33,14 @@ interface TextStatistics {
   averageWordsPerPage: number
   mostCommonWords: Array<{ word: string; count: number }>
   textDensity: number
-  readabilityScore?: number
 }
 
 const TextExtractionTool: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<any>(null)
   const [isDragOver, setIsDragOver] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
+  const [error, setError] = useState('')
+  const [output, setOutput] = useState<{ name: string; data: Uint8Array; mimeType: string } | null>(null)
   const [extractedText, setExtractedText] = useState<ExtractedText[]>([])
   const [statistics, setStatistics] = useState<TextStatistics | null>(null)
   const [activeTab, setActiveTab] = useState<'options' | 'preview' | 'results' | 'statistics'>('options')
@@ -70,23 +55,12 @@ const TextExtractionTool: React.FC = () => {
   const [options, setOptions] = useState<ExtractionOptions>({
     extractionMode: 'all',
     pageRange: '',
-    includeHeaders: true,
-    includeFooters: true,
-    includeHiddenText: false,
-    preserveFormatting: true,
     outputFormat: 'plain',
     cleanupOptions: {
       removeExtraSpaces: true,
       removeLineBreaks: false,
       removeSpecialChars: false,
       normalizeWhitespace: true
-    },
-    textFiltering: {
-      minWordLength: 1,
-      maxWordLength: 50,
-      excludeNumbers: false,
-      excludeSymbols: false,
-      customPatterns: []
     }
   })
 
@@ -102,9 +76,9 @@ const TextExtractionTool: React.FC = () => {
     const totalCharacters = extractedText.reduce((sum, page) => sum + page.characterCount, 0)
     
     // Calculate word frequency
-    const wordCounts: { [key: string]: number } = {}
+    const wordCounts: Record<string, number> = Object.create(null)
     extractedText.forEach(page => {
-      const words: string[] = page.content.toLowerCase().match(/\b\w+\b/g) || []
+      const words: string[] = page.content.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []
       words.forEach(word => {
         if (word.length >= 3) { // Only count words with 3+ characters
           wordCounts[word] = (wordCounts[word] || 0) + 1
@@ -125,27 +99,10 @@ const TextExtractionTool: React.FC = () => {
       totalCharacters,
       averageWordsPerPage: textDensity,
       mostCommonWords,
-      textDensity,
-      readabilityScore: calculateReadabilityScore(extractedText.map(p => p.content).join(' '))
+      textDensity
     }
 
     setStatistics(stats)
-  }
-
-  const calculateReadabilityScore = (text: string): number => {
-    // Simple Flesch Reading Ease approximation
-    const sentences = text.split(/[.!?]+/).length - 1
-    const words = text.split(/\s+/).length
-    const syllables = text.split(/[aeiouAEIOU]/).length - 1
-
-    if (sentences === 0 || words === 0) return 0
-
-    const avgSentenceLength = words / sentences
-    const avgSyllablesPerWord = syllables / words
-
-    return Math.max(0, Math.min(100, 
-      206.835 - (1.015 * avgSentenceLength) - (84.6 * avgSyllablesPerWord)
-    ))
   }
 
   const applyTextFiltering = () => {
@@ -166,8 +123,9 @@ const TextExtractionTool: React.FC = () => {
   }
 
   const handleFileSelect = async (file: File) => {
-    if (file.type !== 'application/pdf') {
-      alert('Please select a PDF file.')
+    setError('')
+    if (!isValidPDFFile(file)) {
+      setError('Choose a PDF file.')
       return
     }
 
@@ -190,13 +148,14 @@ const TextExtractionTool: React.FC = () => {
       }
       
       setSelectedFile(fileData)
+      setOutput(null)
       setExtractedText([])
       setStatistics(null)
       setSelectedPage(1)
       console.log('PDF loaded:', fileData.name, `${pageCount} pages`)
     } catch (error) {
       console.error('Error loading PDF:', error)
-      alert('Error loading PDF file. Please try again.')
+      setError('Could not open this PDF. Choose a readable, unlocked PDF.')
     }
   }
 
@@ -228,200 +187,110 @@ const TextExtractionTool: React.FC = () => {
   const extractText = async () => {
     if (!selectedFile) return
 
+    setError('')
+    let pages: number[]
+    if (options.extractionMode === 'all') {
+      pages = Array.from({ length: selectedFile.pageCount }, (_, index) => index + 1)
+    } else {
+      const selected = new Set<number>()
+      for (const token of options.pageRange.split(',')) {
+        const match = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(token.trim())
+        const first = Number(match?.[1])
+        const last = Number(match?.[2] ?? match?.[1])
+        if (!match || first < 1 || last > selectedFile.pageCount || first > last) {
+          setError(`Enter page numbers from 1 to ${selectedFile.pageCount} using commas and ascending ranges, such as 1, 3-5.`)
+          return
+        }
+        for (let page = first; page <= last; page++) selected.add(page)
+      }
+      pages = Array.from(selected).sort((a, b) => a - b)
+    }
+    if (pages.length === 0) {
+      setError('Select at least one page to extract.')
+      return
+    }
+
     setIsProcessing(true)
     setActiveTab('preview')
+    setExtractedText([])
+    setStatistics(null)
+    setOutput(null)
     const jobId = `text-extraction-${Date.now()}`
-    
+
     try {
       addJob({
-        id: jobId,
-        type: 'text-extraction',
-        name: `Extract text from ${selectedFile.name}`,
-        status: 'processing',
-        fileIds: [selectedFile.id],
-        progress: 0,
-        startTime: Date.now(),
-        cancellable: true
+        id: jobId, type: 'text-extraction', name: `Extract text from ${selectedFile.name}`,
+        status: 'processing', fileIds: [selectedFile.id], progress: 0, startTime: Date.now(), cancellable: false
       })
 
-      const results: ExtractedText[] = []
-
-      // Determine pages to process
-      let pagesToProcess: number[] = []
-      
-      switch (options.extractionMode) {
-        case 'all':
-          pagesToProcess = Array.from({ length: selectedFile.pageCount }, (_, i) => i)
-          break
-        case 'pages':
-          // Parse page range
+      const result: ExtractedText[] = []
+      const doc = await loadPDFDocument(selectedFile.data)
+      try {
+        for (const [index, pageNumber] of pages.entries()) {
           try {
-            const ranges = options.pageRange.split(',').map(s => s.trim())
-            for (const range of ranges) {
-              if (range.includes('-')) {
-                const [start, end] = range.split('-').map(s => parseInt(s.trim()) - 1)
-                for (let i = start; i <= Math.min(end, selectedFile.pageCount - 1); i++) {
-                  if (i >= 0) pagesToProcess.push(i)
-                }
-              } else {
-                const page = parseInt(range) - 1
-                if (page >= 0 && page < selectedFile.pageCount) {
-                  pagesToProcess.push(page)
-                }
-              }
+            const page = await doc.getPage(pageNumber)
+            const { items } = await page.getTextContent()
+            let text = items.map(item => 'str' in item ? item.str + (item.hasEOL ? '\n' : ' ') : '').join('')
+            let confidence: number | undefined
+
+            if (!text.trim()) {
+              const image = await workerManager.renderPageAsImage(selectedFile.data, pageNumber - 1, { scale: 2 })
+              const ocr = await workerManager.performOCR(image, { language: 'eng' })
+              text = ocr.text
+              confidence = ocr.confidence
             }
+            const content = applyCleanupOptions(text)
+            result.push({
+              pageNumber, content, confidence,
+              wordCount: content.match(/[\p{L}\p{N}]+/gu)?.length ?? 0,
+              characterCount: content.length
+            })
+            updateJob(jobId, { progress: Math.round((index + 1) / pages.length * 90) })
           } catch (error) {
-            console.error('Error parsing page range:', error)
-            pagesToProcess = Array.from({ length: selectedFile.pageCount }, (_, i) => i)
+            const reason = error instanceof Error ? error.message : 'Unknown error'
+            throw new Error(`Could not extract page ${pageNumber}: ${reason}`)
           }
-          break
-        case 'regions':
-          // For regions, process all pages but later filter content
-          pagesToProcess = Array.from({ length: selectedFile.pageCount }, (_, i) => i)
-          break
-      }
-
-      // Process each page
-      for (let i = 0; i < pagesToProcess.length; i++) {
-        const pageIndex = pagesToProcess[i]
-        const pageNumber = pageIndex + 1
-        
-        updateJob(jobId, { progress: (i / pagesToProcess.length) * 80 })
-
-        try {
-          // Render PDF page as image for OCR
-          const imageData = await workerManager.renderPageAsImage(
-            selectedFile.data,
-            pageIndex,
-            { scale: options.textFiltering.minWordLength > 3 ? 2.5 : 2.0 } // Higher resolution for better accuracy
-          )
-          
-          // Perform OCR to extract text
-          const ocrResult = await workerManager.performOCR(imageData, {
-            language: 'eng' // Default to English, could be configurable
-          })
-          
-          // Update progress after OCR completion
-          updateJob(jobId, { 
-            progress: (i / pagesToProcess.length) * 85
-          })
-          
-          // Apply cleanup options to the extracted text
-          const cleanedText = applyCleanupOptions(ocrResult.text)
-          const wordCount = (cleanedText.match(/\b\w+\b/g) || []).length
-          const characterCount = cleanedText.length
-          
-          const result: ExtractedText = {
-            pageNumber,
-            content: cleanedText,
-            wordCount,
-            characterCount,
-            confidence: ocrResult.confidence,
-            metadata: {
-              fontSize: [12, 14], // Would be extracted from PDF in full implementation
-              fontNames: ['Unknown'], // Would be extracted from PDF
-              hasImages: false, // Would be detected from PDF
-              hasHeaders: options.includeHeaders && pageNumber === 1,
-              hasFooters: options.includeFooters && pageNumber === selectedFile.pageCount
-            }
-          }
-          
-          results.push(result)
-          
-        } catch (ocrError) {
-          console.error(`Text extraction error on page ${pageNumber}:`, ocrError)
-          
-          // Fallback result for failed OCR
-          const errorResult: ExtractedText = {
-            pageNumber,
-            content: `Text extraction failed for page ${pageNumber}. Error: ${ocrError instanceof Error ? ocrError.message : 'Unknown error'}`,
-            wordCount: 0,
-            characterCount: 0,
-            confidence: 0,
-            metadata: {
-              fontSize: [],
-              fontNames: [],
-              hasImages: false,
-              hasHeaders: false,
-              hasFooters: false
-            }
-          }
-          
-          results.push(errorResult)
         }
+      } finally {
+        await doc.destroy()
+      }
+      if (!result.some(page => page.content.trim())) {
+        throw new Error('No text was found on the selected pages. Choose a different page range or use a clearer scan.')
       }
 
-      setExtractedText(results)
-      updateJob(jobId, { progress: 90 })
-
-      // Create output files
-      const allText = results.map(r => `Page ${r.pageNumber}:\n${r.content}\n\n`).join('')
-      
-      // Create text file
-      let outputContent = allText
-      let fileExtension = 'txt'
+      let content = result.map(page => `Page ${page.pageNumber}:\n${page.content}\n\n`).join('')
+      let extension = 'txt'
       let mimeType = 'text/plain'
-
       switch (options.outputFormat) {
         case 'markdown':
-          outputContent = convertToMarkdown(results)
-          fileExtension = 'md'
+          content = convertToMarkdown(result)
+          extension = 'md'
           mimeType = 'text/markdown'
           break
         case 'html':
-          outputContent = convertToHTML(results)
-          fileExtension = 'html'
+          content = convertToHTML(result)
+          extension = 'html'
           mimeType = 'text/html'
           break
         case 'structured':
-          outputContent = JSON.stringify(results, null, 2)
-          fileExtension = 'json'
+          content = JSON.stringify(result, null, 2)
+          extension = 'json'
           mimeType = 'application/json'
           break
       }
 
-      const outputBlob = new Blob([outputContent], { type: mimeType })
-      const outputData = new Uint8Array(await outputBlob.arrayBuffer())
-      
-      const outputFileName = selectedFile.name.replace(/\.pdf$/i, `_extracted.${fileExtension}`)
-      const outputBuffer = outputData.buffer.slice(
-        outputData.byteOffset,
-        outputData.byteOffset + outputData.byteLength
-      ) as ArrayBuffer
-      
-      const outputFile = {
-        id: `extracted-text-${Date.now()}`,
-        name: outputFileName,
-        size: outputData.byteLength,
-        type: mimeType,
-        lastModified: Date.now(),
-        file: new File([outputBuffer], outputFileName, { type: mimeType }),
-        data: outputData
-      } as any
-      
-      addFile(outputFile)
-
-      updateJob(jobId, {
-        status: 'completed',
-        progress: 100,
-        endTime: Date.now()
-      })
-
+      const name = selectedFile.name.replace(/\.pdf$/i, '') + `_extracted.${extension}`
+      const data = new TextEncoder().encode(content)
+      addFile({ id: `${jobId}-output`, name, size: data.byteLength, type: mimeType, lastModified: Date.now(), data } as any)
+      setOutput({ name, data, mimeType })
+      setExtractedText(result)
+      setSelectedPage(pages[0])
+      updateJob(jobId, { status: 'completed', progress: 100, endTime: Date.now() })
       setActiveTab('results')
-      console.log('Text extraction completed', { 
-        pages: results.length,
-        totalWords: results.reduce((sum, r) => sum + r.wordCount, 0),
-        avgConfidence: results.reduce((sum, r) => sum + (r.confidence ?? 0), 0) / results.length,
-        options 
-      })
-
     } catch (error) {
-      console.error('Error extracting text:', error)
-      updateJob(jobId, {
-        status: 'failed',
-        error: error instanceof Error ? error.message : 'Unknown error',
-        endTime: Date.now()
-      })
+      const message = error instanceof Error ? error.message : 'Could not extract text.'
+      setError(message)
+      updateJob(jobId, { status: 'failed', error: message, endTime: Date.now() })
     } finally {
       setIsProcessing(false)
     }
@@ -431,7 +300,7 @@ const TextExtractionTool: React.FC = () => {
     let cleaned = text
 
     if (options.cleanupOptions.removeExtraSpaces) {
-      cleaned = cleaned.replace(/\s+/g, ' ')
+      cleaned = cleaned.replace(/[^\S\r\n]+/g, ' ')
     }
 
     if (options.cleanupOptions.removeLineBreaks) {
@@ -443,16 +312,18 @@ const TextExtractionTool: React.FC = () => {
     }
 
     if (options.cleanupOptions.normalizeWhitespace) {
-      cleaned = cleaned.trim().replace(/\s+/g, ' ')
+      cleaned = cleaned.replace(/\r\n?/g, '\n').trim()
     }
 
     return cleaned
   }
 
+  const escapeMarkup = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
   const convertToMarkdown = (results: ExtractedText[]): string => {
     return results.map(result => {
       let content = `# Page ${result.pageNumber}\n\n`
-      content += result.content.replace(/\n/g, '\n\n')
+      content += escapeMarkup(result.content).replace(/\n/g, '\n\n')
       content += '\n\n---\n\n'
       return content
     }).join('')
@@ -463,7 +334,7 @@ const TextExtractionTool: React.FC = () => {
     
     results.forEach(result => {
       html += `<div class="page">\n<h2>Page ${result.pageNumber}</h2>\n`
-      html += `<div class="content">\n${result.content.replace(/\n/g, '<br>\n')}\n</div>\n</div>\n\n`
+      html += `<div class="content">\n${escapeMarkup(result.content).replace(/\n/g, '<br>\n')}\n</div>\n</div>\n\n`
     })
     
     html += '</body>\n</html>'
@@ -500,7 +371,7 @@ const TextExtractionTool: React.FC = () => {
             </div>
             <div>
               <h1 className="text-xl font-semibold text-gray-900 dark:text-gray-100">Extract Text</h1>
-              <p className="text-sm text-gray-500 dark:text-gray-400">Extract and analyze text content from PDF documents</p>
+              <p className="text-sm text-gray-500 dark:text-gray-400">Extract embedded text or use English OCR for scanned pages</p>
             </div>
           </div>
           {selectedFile && (
@@ -520,6 +391,7 @@ const TextExtractionTool: React.FC = () => {
         </div>
       </div>
 
+      {error && <p role="alert" className="px-6 py-3 text-sm text-red-700 dark:text-red-300">{error}</p>}
       <div className="flex-1 flex overflow-hidden">
         {!selectedFile ? (
           /* File Upload */
@@ -616,8 +488,7 @@ const TextExtractionTool: React.FC = () => {
                           <div className="space-y-2">
                             {[
                               { value: 'all', label: 'All Pages', description: 'Extract text from all pages' },
-                              { value: 'pages', label: 'Specific Pages', description: 'Extract from selected page range' },
-                              { value: 'regions', label: 'Text Regions', description: 'Extract from specific content areas' }
+                              { value: 'pages', label: 'Specific Pages', description: 'Extract from selected page range' }
                             ].map(mode => (
                               <label key={mode.value} className="flex items-start">
                                 <input
@@ -644,6 +515,7 @@ const TextExtractionTool: React.FC = () => {
                             <div className="mt-3 ml-6">
                               <input
                                 type="text"
+                                aria-label="Page range"
                                 value={options.pageRange}
                                 onChange={(e) => setOptions({ ...options, pageRange: e.target.value })}
                                 placeholder="e.g., 1-5, 8, 10-12"
@@ -658,39 +530,13 @@ const TextExtractionTool: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Content Options */}
-                    <div>
-                      <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-                        Content Options
-                      </h4>
-                      <div className="grid grid-cols-2 gap-4">
-                        {[
-                          { key: 'includeHeaders', label: 'Include Headers' },
-                          { key: 'includeFooters', label: 'Include Footers' },
-                          { key: 'includeHiddenText', label: 'Include Hidden Text' },
-                          { key: 'preserveFormatting', label: 'Preserve Formatting' }
-                        ].map(option => (
-                          <label key={option.key} className="flex items-center">
-                            <input
-                              type="checkbox"
-                              checked={options[option.key as keyof ExtractionOptions] as boolean}
-                              onChange={(e) => setOptions({ ...options, [option.key]: e.target.checked })}
-                              className="mr-2"
-                            />
-                            <span className="text-sm text-gray-700 dark:text-gray-300">
-                              {option.label}
-                            </span>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-
                     {/* Output Format */}
                     <div>
                       <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
                         Output Format
                       </h4>
                       <select
+                        aria-label="Output format"
                         value={options.outputFormat}
                         onChange={(e) => setOptions({ ...options, outputFormat: e.target.value as any })}
                         className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
@@ -727,78 +573,6 @@ const TextExtractionTool: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Text Filtering */}
-                    <div>
-                      <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-                        Text Filtering
-                      </h4>
-                      <div className="grid grid-cols-2 gap-4">
-                        <div>
-                          <label className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
-                            Min Word Length: {options.textFiltering.minWordLength}
-                          </label>
-                          <input
-                            type="range"
-                            min="1"
-                            max="10"
-                            value={options.textFiltering.minWordLength}
-                            onChange={(e) => setOptions({
-                              ...options,
-                              textFiltering: { ...options.textFiltering, minWordLength: parseInt(e.target.value) }
-                            })}
-                            className="w-full"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
-                            Max Word Length: {options.textFiltering.maxWordLength}
-                          </label>
-                          <input
-                            type="range"
-                            min="10"
-                            max="100"
-                            value={options.textFiltering.maxWordLength}
-                            onChange={(e) => setOptions({
-                              ...options,
-                              textFiltering: { ...options.textFiltering, maxWordLength: parseInt(e.target.value) }
-                            })}
-                            className="w-full"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="mt-3 flex space-x-6">
-                        <label className="flex items-center">
-                          <input
-                            type="checkbox"
-                            checked={options.textFiltering.excludeNumbers}
-                            onChange={(e) => setOptions({
-                              ...options,
-                              textFiltering: { ...options.textFiltering, excludeNumbers: e.target.checked }
-                            })}
-                            className="mr-2"
-                          />
-                          <span className="text-sm text-gray-700 dark:text-gray-300">
-                            Exclude Numbers
-                          </span>
-                        </label>
-
-                        <label className="flex items-center">
-                          <input
-                            type="checkbox"
-                            checked={options.textFiltering.excludeSymbols}
-                            onChange={(e) => setOptions({
-                              ...options,
-                              textFiltering: { ...options.textFiltering, excludeSymbols: e.target.checked }
-                            })}
-                            className="mr-2"
-                          />
-                          <span className="text-sm text-gray-700 dark:text-gray-300">
-                            Exclude Symbols
-                          </span>
-                        </label>
-                      </div>
-                    </div>
                   </div>
                 )}
 
@@ -894,6 +668,7 @@ const TextExtractionTool: React.FC = () => {
                             <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 w-4 h-4" />
                             <input
                               type="text"
+                              aria-label="Search extracted text"
                               value={searchQuery}
                               onChange={(e) => setSearchQuery(e.target.value)}
                               placeholder="Search in extracted text..."
@@ -908,6 +683,17 @@ const TextExtractionTool: React.FC = () => {
                             Copy All
                           </button>
                         </div>
+
+                        {output && (
+                          <button
+                            type="button"
+                            onClick={() => downloadFile(output.data, output.name, output.mimeType)}
+                            className="flex items-center px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
+                          >
+                            <Download className="w-4 h-4 mr-2" />
+                            Download extracted text
+                          </button>
+                        )}
 
                         {/* Extracted Text Display */}
                         <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700">
@@ -1021,19 +807,6 @@ const TextExtractionTool: React.FC = () => {
                             </div>
                           </div>
 
-                          {statistics.readabilityScore !== undefined && (
-                            <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-4">
-                              <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-                                Readability Score
-                              </h4>
-                              <div className="text-3xl font-bold text-gray-900 dark:text-gray-100 mb-1">
-                                {statistics.readabilityScore.toFixed(0)}
-                              </div>
-                              <div className="text-sm text-gray-500 dark:text-gray-400">
-                                Flesch Reading Ease
-                              </div>
-                            </div>
-                          )}
                         </div>
 
                         {/* Most Common Words */}
@@ -1069,9 +842,9 @@ const TextExtractionTool: React.FC = () => {
                                 <div className="text-gray-600 dark:text-gray-400 space-x-4">
                                   <span>{page.wordCount} words</span>
                                   <span>{page.characterCount} chars</span>
-                                  {page.metadata.hasImages && <span className="text-blue-600 dark:text-blue-400">📷</span>}
-                                  {page.metadata.hasHeaders && <span className="text-green-600 dark:text-green-400">↑</span>}
-                                  {page.metadata.hasFooters && <span className="text-orange-600 dark:text-orange-400">↓</span>}
+
+
+
                                 </div>
                               </div>
                             ))}
@@ -1118,9 +891,9 @@ const TextExtractionTool: React.FC = () => {
                   <ul className="space-y-1 text-gray-600 dark:text-gray-400">
                     <li>Mode: {options.extractionMode}</li>
                     <li>Format: {options.outputFormat}</li>
-                    <li>Headers: {options.includeHeaders ? 'Yes' : 'No'}</li>
-                    <li>Footers: {options.includeFooters ? 'Yes' : 'No'}</li>
-                    <li>Formatting: {options.preserveFormatting ? 'Preserved' : 'Plain'}</li>
+
+
+
                     <li>Cleanup: {Object.values(options.cleanupOptions).some(v => v) ? 'Enabled' : 'None'}</li>
                   </ul>
                 </div>

@@ -1,6 +1,5 @@
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, Image, RefreshCw, AlertCircle, Eye, Download, Trash2, FileImage } from 'lucide-react'
-import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 
@@ -25,11 +24,12 @@ const ConvertFromPDFTool: React.FC = () => {
   const [isDragOver, setIsDragOver] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
   const [totalPages, setTotalPages] = useState(0)
-  const [preview, setPreview] = useState<string | null>(null)
+  const [errorMessage, setErrorMessage] = useState('')
+  const [outputs, setOutputs] = useState<File[]>([])
+  const fileRequest = useRef(0)
   const [pagePreview, setPagePreview] = useState<string[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<ConvertOptions>({
@@ -49,7 +49,7 @@ const ConvertFromPDFTool: React.FC = () => {
   })
 
   const formatInfo = {
-    png: { name: 'PNG', description: 'High quality, transparent background support', lossy: false },
+    png: { name: 'PNG', description: 'Lossless image export', lossy: false },
     jpeg: { name: 'JPEG', description: 'Smaller files, good for photos', lossy: true },
     webp: { name: 'WebP', description: 'Modern format, small size, high quality', lossy: true },
   }
@@ -62,109 +62,67 @@ const ConvertFromPDFTool: React.FC = () => {
   ]
 
   const handleFileSelect = async (file: File) => {
-    if (file.type !== 'application/pdf') {
-      alert('Please select a PDF file')
+    if (isProcessing) return
+    const request = ++fileRequest.current
+    setErrorMessage('')
+    setSelectedFile(null)
+    setTotalPages(0)
+    setPagePreview([])
+    setOutputs([])
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+      setErrorMessage('Choose a PDF file.')
       return
     }
 
-    setSelectedFile(file)
-    setPreview(null)
-    setPagePreview([])
-    await generatePreview(file)
-    await getTotalPages(file)
-  }
-
-  const generatePreview = async (file: File) => {
     try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
       const { loadPDFDocument, getPageThumbnail } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      
-      // Generate preview for first page
-      const page = await doc.getPage(1)
-      const thumbnail = await getPageThumbnail(page, 200)
-      setPreview(thumbnail)
+      const doc = await loadPDFDocument(new Uint8Array(await file.arrayBuffer()))
+      try {
+        if (request !== fileRequest.current) return
+        if (!doc.numPages) throw new Error('This PDF has no pages.')
+        setSelectedFile(file)
+        setTotalPages(doc.numPages)
+        setOptions(prev => ({
+          ...prev,
+          pageRange: { enabled: prev.pageRange.enabled, start: 1, end: doc.numPages }
+        }))
 
-      // Generate previews for first few pages
-      const previews: string[] = []
-      const maxPages = Math.min(doc.numPages, 6)
-      for (let i = 1; i <= maxPages; i++) {
-        const page = await doc.getPage(i)
-        const thumbnail = await getPageThumbnail(page, 120)
-        previews.push(thumbnail)
+        const previews: string[] = []
+        for (let i = 1; i <= Math.min(doc.numPages, 6); i++) {
+          if (request !== fileRequest.current) return
+          previews.push(await getPageThumbnail(await doc.getPage(i), 120))
+        }
+        if (request === fileRequest.current) setPagePreview(previews)
+      } finally {
+        await doc.destroy()
       }
-      setPagePreview(previews)
     } catch (error) {
-      console.error('Error generating preview:', error)
-    }
-  }
-
-  const getTotalPages = async (file: File) => {
-    try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
-      const { loadPDFDocument } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      setTotalPages(doc.numPages)
-      setOptions(prev => ({
-        ...prev,
-        pageRange: { ...prev.pageRange, end: doc.numPages }
-      }))
-    } catch (error) {
-      console.error('Error getting page count:', error)
-    }
-  }
-
-  const getEffectivePageRange = () => {
-    if (options.pageRange.enabled) {
-      return {
-        start: Math.max(1, options.pageRange.start),
-        end: Math.min(totalPages, options.pageRange.end)
+      if (request === fileRequest.current) {
+        setErrorMessage(error instanceof Error ? error.message : 'Could not open this PDF.')
       }
     }
-    return { start: 1, end: totalPages }
   }
 
-  const generateFileName = (pageNum: number, total: number): string => {
-    let filename = options.naming.prefix
+  const range = options.pageRange.enabled ? options.pageRange : { start: 1, end: totalPages }
+  const validRange = Number.isInteger(range.start) && Number.isInteger(range.end) &&
+    range.start >= 1 && range.end >= range.start && range.end <= totalPages
+  const pageCount = validRange ? range.end - range.start + 1 : 0
+  const numberOutput = pageCount > 1 || options.naming.includePageNumber
 
-    if (options.naming.includePageNumber) {
-      if (options.naming.zeroPrefix) {
-        const padding = total.toString().length
-        filename += `_${pageNum.toString().padStart(padding, '0')}`
-      } else {
-        filename += `_${pageNum}`
-      }
-    }
-
-    return filename + `.${options.format}`
+  const generateFileName = (pageNum: number): string => {
+    const prefix = options.naming.prefix.trim().replace(/[<>:"/\\|?*]/g, '_') || 'page'
+    const padding = options.naming.zeroPrefix ? String(range.end).length : 1
+    const suffix = numberOutput ? '_' + String(pageNum).padStart(padding, '0') : ''
+    return prefix + suffix + '.' + options.format
   }
 
-  const estimateFileSize = (): string => {
-    if (!selectedFile) return '0 MB'
-
-    const range = getEffectivePageRange()
-    const pageCount = range.end - range.start + 1
-    
-    // Rough estimation based on format and DPI
-    let avgSizePerPage = 0
-    switch (options.format) {
-      case 'png':
-        avgSizePerPage = (options.dpi / 150) * 500 * 1024 // ~500KB at 150 DPI
-        break
-      case 'jpeg':
-        avgSizePerPage = (options.dpi / 150) * (options.quality / 100) * 200 * 1024 // ~200KB at 150 DPI, 100% quality
-        break
-      case 'webp':
-        avgSizePerPage = (options.dpi / 150) * (options.quality / 100) * 150 * 1024 // ~150KB at 150 DPI, 100% quality
-        break
-    }
-
-    const totalSize = avgSizePerPage * pageCount
-    return totalSize > 1024 * 1024 
-      ? `~${(totalSize / (1024 * 1024)).toFixed(1)} MB`
-      : `~${(totalSize / 1024).toFixed(0)} KB`
+  const downloadImage = (file: File) => {
+    const url = URL.createObjectURL(file)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = file.name
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -183,7 +141,7 @@ const ConvertFromPDFTool: React.FC = () => {
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
       handleFileSelect(e.dataTransfer.files[0])
     }
-  }, [])
+  }, [isProcessing])
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -192,12 +150,11 @@ const ConvertFromPDFTool: React.FC = () => {
   }
 
   const handleConvertToImages = async () => {
-    if (!selectedFile) return
-
-    const range = getEffectivePageRange()
-    const pageCount = range.end - range.start + 1
+    if (!selectedFile || !validRange || isProcessing) return
 
     setIsProcessing(true)
+    setErrorMessage('')
+    setOutputs([])
     const jobId = `convert-to-images-${Date.now()}`
     
     try {
@@ -228,35 +185,17 @@ const ConvertFromPDFTool: React.FC = () => {
         const imageResult = await workerManager.convertPDFPageToImage(
           uint8Array,
           pageNum - 1,
-          options.format
+          options.format,
+          { dpi: options.dpi, quality: options.quality }
         )
         images.push(imageResult)
       }
 
       updateJob(jobId, { progress: 95 })
 
-      // Create image files and add them to the app store
-      images.forEach((imageData, index) => {
-        const pageNum = range.start + index
-        const fileName = generateFileName(pageNum, pageCount)
-        const imageBuffer = imageData.buffer.slice(
-          imageData.byteOffset,
-          imageData.byteOffset + imageData.byteLength
-        ) as ArrayBuffer
-        
-        const imageFile = {
-          id: `image-${Date.now()}-${index}`,
-          name: fileName,
-          size: imageData.byteLength,
-          type: `image/${options.format}`,
-          lastModified: Date.now(),
-          file: new File([imageBuffer], fileName, { type: `image/${options.format}` }),
-          pageCount: 1,
-          data: imageData
-        } as any
-        
-        addFile(imageFile)
-      })
+      setOutputs(images.map((imageData, index) => new File(
+        [new Uint8Array(imageData)], generateFileName(range.start + index), { type: 'image/' + options.format }
+      )))
 
       updateJob(jobId, {
         status: 'completed',
@@ -268,6 +207,7 @@ const ConvertFromPDFTool: React.FC = () => {
 
     } catch (error) {
       console.error('Error converting PDF to images:', error)
+      setErrorMessage(error instanceof Error ? error.message : 'Could not convert this PDF.')
       updateJob(jobId, {
         status: 'failed',
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -295,7 +235,7 @@ const ConvertFromPDFTool: React.FC = () => {
           {selectedFile && (
             <button
               onClick={handleConvertToImages}
-              disabled={isProcessing}
+              disabled={isProcessing || !validRange}
               className="flex items-center px-4 py-2 bg-pink-600 text-white rounded-lg hover:bg-pink-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               {isProcessing ? (
@@ -312,6 +252,21 @@ const ConvertFromPDFTool: React.FC = () => {
       <div className="flex-1 flex overflow-hidden">
         {/* Main Content */}
         <div className="flex-1 overflow-auto p-6 space-y-6">
+          {errorMessage && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{errorMessage}</p>}
+          {outputs.length > 0 && (
+            <div className="space-y-2">
+              <p role="status">{outputs.length} {outputs.length === 1 ? 'image is' : 'images are'} ready to download.</p>
+              <ul className="space-y-2">
+                {outputs.map(file => (
+                  <li key={file.name}>
+                    <button type="button" className="btn btn-secondary" onClick={() => downloadImage(file)}>
+                      <Download className="h-4 w-4" aria-hidden="true" /> {file.name}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {/* File Upload */}
           <div
             className={`relative border-2 border-dashed rounded-lg p-6 transition-colors ${
@@ -337,12 +292,13 @@ const ConvertFromPDFTool: React.FC = () => {
                   id="file-upload"
                   name="file-upload"
                   type="file"
+                  disabled={isProcessing}
                   className="sr-only"
                   accept=".pdf"
                   onChange={handleFileInputChange}
                 />
               </div>
-              <p className="text-xs text-gray-500 dark:text-gray-400">PDF files up to 10MB</p>
+
             </div>
           </div>
 
@@ -359,11 +315,16 @@ const ConvertFromPDFTool: React.FC = () => {
                 </div>
                 <button
                   onClick={() => {
+                    fileRequest.current++
                     setSelectedFile(null)
-                    setPreview(null)
+                    setErrorMessage('')
+                    setOutputs([])
                     setPagePreview([])
                     setTotalPages(0)
                   }}
+                  type="button"
+                  aria-label="Remove PDF"
+                  disabled={isProcessing}
                   className="text-red-500 hover:text-red-700"
                 >
                   <Trash2 className="w-4 h-4" />
@@ -387,6 +348,7 @@ const ConvertFromPDFTool: React.FC = () => {
                     {Object.entries(formatInfo).map(([format, info]) => (
                       <button
                         key={format}
+                        aria-pressed={options.format === format}
                         onClick={() => setOptions({ ...options, format: format as any })}
                         className={`p-4 text-left border rounded-lg transition-colors ${
                           options.format === format
@@ -431,6 +393,7 @@ const ConvertFromPDFTool: React.FC = () => {
                     {dpiOptions.map((dpi) => (
                       <button
                         key={dpi.value}
+                        aria-pressed={options.dpi === dpi.value}
                         onClick={() => setOptions({ ...options, dpi: dpi.value })}
                         className={`p-3 text-left border rounded-lg transition-colors ${
                           options.dpi === dpi.value
@@ -472,10 +435,11 @@ const ConvertFromPDFTool: React.FC = () => {
                           type="number"
                           min="1"
                           max={totalPages}
-                          value={options.pageRange.start}
+                          aria-label="Start Page"
+                          value={options.pageRange.start || ''}
                           onChange={(e) => setOptions({
                             ...options,
-                            pageRange: { ...options.pageRange, start: parseInt(e.target.value) || 1 }
+                            pageRange: { ...options.pageRange, start: Number(e.target.value) }
                           })}
                           className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                         />
@@ -489,15 +453,21 @@ const ConvertFromPDFTool: React.FC = () => {
                           type="number"
                           min="1"
                           max={totalPages}
-                          value={options.pageRange.end}
+                          aria-label="End Page"
+                          value={options.pageRange.end || ''}
                           onChange={(e) => setOptions({
                             ...options,
-                            pageRange: { ...options.pageRange, end: parseInt(e.target.value) || totalPages }
+                            pageRange: { ...options.pageRange, end: Number(e.target.value) }
                           })}
                           className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                         />
                       </div>
                     </div>
+                  )}
+                  {options.pageRange.enabled && !validRange && (
+                    <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">
+                      Enter start and end pages between 1 and {totalPages}, with the end at or after the start.
+                    </p>
                   )}
                 </div>
 
@@ -527,7 +497,8 @@ const ConvertFromPDFTool: React.FC = () => {
                       <label className="flex items-center">
                         <input
                           type="checkbox"
-                          checked={options.naming.includePageNumber}
+                          checked={numberOutput}
+                          disabled={pageCount > 1}
                           onChange={(e) => setOptions({
                             ...options,
                             naming: { ...options.naming, includePageNumber: e.target.checked }
@@ -537,7 +508,8 @@ const ConvertFromPDFTool: React.FC = () => {
                         <span className="text-sm text-gray-700 dark:text-gray-300">Include page number</span>
                       </label>
                       
-                      {options.naming.includePageNumber && (
+                      {pageCount > 1 && <p className="text-xs text-gray-600 dark:text-gray-400">Page numbers keep each filename unique when exporting multiple pages.</p>}
+                      {numberOutput && (
                         <label className="flex items-center ml-6">
                           <input
                             type="checkbox"
@@ -557,12 +529,10 @@ const ConvertFromPDFTool: React.FC = () => {
 
                 {/* Preview Output */}
                 {(() => {
-                  const range = getEffectivePageRange()
-                  const pageCount = range.end - range.start + 1
                   const sampleFiles = [
-                    generateFileName(range.start, pageCount),
-                    generateFileName(range.start + 1, pageCount),
-                    generateFileName(range.start + 2, pageCount)
+                    generateFileName(range.start),
+                    generateFileName(range.start + 1),
+                    generateFileName(range.start + 2)
                   ].slice(0, Math.min(3, pageCount))
 
                   return (
@@ -572,7 +542,7 @@ const ConvertFromPDFTool: React.FC = () => {
                         <div>Format: {formatInfo[options.format].name}</div>
                         <div>Resolution: {options.dpi} DPI</div>
                         <div>Pages to convert: {pageCount}</div>
-                        <div>Estimated total size: {estimateFileSize()}</div>
+                        <div>Image sizes are reported after export.</div>
                       </div>
                       
                       <div className="mt-3">
@@ -604,8 +574,7 @@ const ConvertFromPDFTool: React.FC = () => {
             <div className="space-y-3">
               {pagePreview.map((thumbnail, index) => {
                 const pageNum = index + 1
-                const range = getEffectivePageRange()
-                const isSelected = pageNum >= range.start && pageNum <= range.end
+                const isSelected = validRange && pageNum >= range.start && pageNum <= range.end
 
                 return (
                   <div
@@ -647,8 +616,6 @@ const ConvertFromPDFTool: React.FC = () => {
             </div>
 
             {(() => {
-              const range = getEffectivePageRange()
-              const pageCount = range.end - range.start + 1
               
               return (
                 <div className="mt-4 p-3 bg-white dark:bg-gray-700 rounded-lg border border-gray-200 dark:border-gray-600">
@@ -658,7 +625,7 @@ const ConvertFromPDFTool: React.FC = () => {
                     <div>Format: {formatInfo[options.format].name}</div>
                     <div>Quality: {formatInfo[options.format].lossy ? `${options.quality}%` : 'Lossless'}</div>
                     <div>DPI: {options.dpi}</div>
-                    <div>Est. size: {estimateFileSize()}</div>
+                    <div>Actual file size: available after export</div>
                   </div>
                 </div>
               )

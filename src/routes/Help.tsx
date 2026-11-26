@@ -1,17 +1,18 @@
-import { CircleHelp, CloudOff, Command, Eye, Globe, HeartHandshake, Lock, ScanLine, Shield, Sparkles, Wrench, Zap } from 'lucide-react'
+import { CircleHelp, Command, Eye, Globe, HeartHandshake, Lock, ScanLine, Shield, Sparkles, Wrench } from 'lucide-react'
+import { Link } from 'react-router-dom'
 
 const playbook = [
   {
-    title: 'Load',
-    text: 'Start from the home drop deck or the editor sidebar. PDFs stay local and enter the current browser session only.'
+    title: 'Open a PDF',
+    text: 'Choose a PDF from the home page or the editor sidebar. To start with a specific task, open the tool first and choose its input files there.'
   },
   {
-    title: 'Choose a lane',
-    text: 'Use the tool atlas to move into organization, editing, OCR, conversion, or metadata work.'
+    title: 'Choose a tool',
+    text: 'Browse the catalog by task. Planned entries describe features that are unavailable in this release.'
   },
   {
-    title: 'Inspect output',
-    text: 'Most tools create new files in-session so you can compare before moving to the editor or the next step.'
+    title: 'Save the result',
+    text: 'Check the output before closing or refreshing the tab. Download any files you want to keep.'
   }
 ]
 
@@ -19,22 +20,22 @@ const groups = [
   {
     icon: Eye,
     title: 'Review & organize',
-    items: ['View PDF', 'Merge PDFs', 'Split PDF', 'Reorder Pages', 'Extract Pages']
+    links: [{ category: 'viewer', name: 'Viewer & Organize' }, { category: 'layout', name: 'Layout' }]
   },
   {
     icon: Wrench,
-    title: 'Edit & mark',
-    items: ['Rotate Pages', 'Crop Pages', 'Page Numbers', 'Headers & Footers', 'Watermark']
+    title: 'Edit & fill',
+    links: [{ category: 'edit', name: 'Edit' }, { category: 'forms', name: 'Forms' }]
   },
   {
     icon: ScanLine,
     title: 'OCR & text',
-    items: ['OCR Text Recognition', 'Searchable PDF', 'Text Extraction']
+    links: [{ category: 'ocr', name: 'OCR' }]
   },
   {
     icon: Sparkles,
     title: 'Convert & optimize',
-    items: ['Convert to PDF', 'Convert from PDF', 'Grayscale', 'Compress PDF']
+    links: [{ category: 'convert', name: 'Convert' }, { category: 'optimize', name: 'Optimize' }]
   }
 ]
 
@@ -42,22 +43,22 @@ const realities = [
   {
     icon: Shield,
     title: 'Privacy model',
-    text: 'The app is designed for client-side processing. Files are not uploaded for standard use.'
+    text: 'PDFs and images are processed in your browser. The app does not upload the files you open.'
   },
   {
-    icon: CloudOff,
-    title: 'Offline-friendly',
-    text: 'After assets load, most flows continue without a network round-trip.'
+    icon: Globe,
+    title: 'Network access',
+    text: 'Opening the app or using an OCR language for the first time may require internet access to load app files and language data.'
   },
   {
     icon: Lock,
     title: 'Security scope',
-    text: 'Metadata editing works today. Password-grade encryption and decryption are still roadmap items because the current browser PDF stack does not support them cleanly.'
+    text: 'Encrypt and decrypt PDFs locally, or use the current owner password to set reader permissions. PDF readers decide whether to enforce those permissions.'
   }
 ]
 
 const environment = [
-  'Modern Chromium, Firefox, or Safari with WebAssembly and Web Workers enabled',
+  'A current desktop browser with JavaScript, WebAssembly, and Web Workers enabled',
   'More memory helps with large image-heavy PDFs and OCR passes',
   'Mobile works for review and lighter jobs; dense multi-file editing is still better on a larger screen'
 ]
@@ -73,10 +74,10 @@ export function Help() {
               Working guide
             </div>
             <h1 className="text-balance text-4xl leading-none text-[color:var(--ink)] sm:text-5xl lg:text-6xl">
-              A straightforward guide to how the PDF workspace behaves.
+              Help with the PDF workspace
             </h1>
             <p className="max-w-2xl text-base leading-7 text-[color:var(--ink-muted)] sm:text-lg">
-              This page explains what is reliable today, what stays local, and where the browser runtime still imposes limits.
+              Learn how to open files, find a tool, and save your results.
             </p>
           </div>
 
@@ -96,8 +97,7 @@ export function Help() {
 
       <section className="mb-6 grid gap-6 lg:grid-cols-[1.05fr_0.95fr]">
         <div className="card-strong p-5 sm:p-6">
-          <div className="section-label mb-3">Tool lanes</div>
-          <h2 className="mb-5 text-3xl text-[color:var(--ink)]">What the workshop covers</h2>
+          <h2 className="mb-5 text-3xl text-[color:var(--ink)]">Find a tool by task</h2>
           <div className="grid gap-4 sm:grid-cols-2">
             {groups.map((group) => {
               const Icon = group.icon
@@ -108,16 +108,17 @@ export function Help() {
                   </div>
                   <h3 className="mb-3 text-2xl text-[color:var(--ink)]">{group.title}</h3>
                   <div className="space-y-2">
-                    {group.items.map((item) => (
-                      <div key={item} className="rounded-full border border-[color:var(--line)] bg-[color:var(--bg-elevated)] px-3 py-2 text-sm text-[color:var(--ink)]">
-                        {item}
-                      </div>
+                    {group.links.map(({ category, name }) => (
+                      <Link key={category} to={`/tools?category=${category}`} className="btn btn-secondary w-full justify-start">
+                        {name}
+                      </Link>
                     ))}
                   </div>
                 </div>
               )
             })}
           </div>
+          <Link to="/tools" className="btn btn-secondary mt-4">See all PDF tools</Link>
         </div>
 
         <div className="grid gap-4">
@@ -165,16 +166,16 @@ export function Help() {
                 text: 'Very large PDFs and OCR-heavy jobs can be slow because they are limited by browser memory and CPU.'
               },
               {
-                title: 'Font fidelity',
-                text: 'Text-driven transforms preserve core structure, but unusual embedded fonts can still vary between viewers.'
+                title: 'Output fidelity',
+                text: 'Review the new PDF before sharing. Grayscale converts selected pages to images, which removes selectable text and interactive elements from those pages.'
               },
               {
                 title: 'Scanned quality',
                 text: 'OCR quality depends heavily on source resolution, skew, noise, and language model coverage.'
               },
               {
-                title: 'Mobile ceilings',
-                text: 'The redesign is mobile-optimized, but long multi-file editing sessions remain more comfortable on desktop.'
+                title: 'Small screens',
+                text: 'A larger screen makes multi-file jobs and side-by-side previews easier to review.'
               }
             ].map((item) => (
               <div key={item.title} className="card p-5">
@@ -184,13 +185,13 @@ export function Help() {
             ))}
           </div>
 
-            <div className="mt-5 rounded-[24px] border border-[color:var(--line)] bg-[color:var(--bg-elevated)] p-5">
+          <div className="mt-5 rounded-[24px] border border-[color:var(--line)] bg-[color:var(--bg-elevated)] p-5">
             <div className="mb-2 flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.22em] text-[color:var(--ink-muted)]">
               <Globe className="h-4 w-4" />
-              Support line
+              If a file will not open
             </div>
             <p className="text-sm leading-6 text-[color:var(--ink-muted)]">
-              If a flow behaves unexpectedly, the fastest debugging path is: verify the source PDF loads in the viewer, reproduce with a smaller sample, then isolate whether the issue is file-specific, OCR-specific, or layout-specific.
+              Try opening it in the PDF viewer. If a tool still fails, retry with a smaller document. For OCR, check that the selected language matches the page and that the scan is readable.
             </p>
           </div>
         </div>

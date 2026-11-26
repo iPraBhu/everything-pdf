@@ -1,21 +1,18 @@
 import React, { useState, useRef, useEffect } from 'react'
-import { Upload, Download, RefreshCw, FileText, Edit3, Check, X, Plus, Search, Eye, Save, Type } from 'lucide-react'
+import { Upload, Download, RefreshCw, FileText, Edit3, Check, X, Plus, Search, Save, Type } from 'lucide-react'
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
+import type { FillablePdfField } from '../../workers/pdfWorker'
 
 interface FormField {
   id: string
   name: string
   type: 'text' | 'number' | 'email' | 'date' | 'textarea' | 'select' | 'checkbox' | 'radio'
   value: string
+  sourceValue: string
   options?: string[] // For select/radio fields
   required?: boolean
-  page: number
-  x: number
-  y: number
-  width: number
-  height: number
   placeholder?: string
   maxLength?: number
   readonly?: boolean
@@ -37,84 +34,52 @@ const FillFormsTool: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<any>(null)
   const [isDragOver, setIsDragOver] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
+  const [isReadingFields, setIsReadingFields] = useState(false)
+  const [error, setError] = useState('')
   const [formFields, setFormFields] = useState<FormField[]>([])
   const [fieldMappings, setFieldMappings] = useState<FormFieldMapping[]>([])
   const [fillData, setFillData] = useState<FillFormData>({})
   const [activeTab, setActiveTab] = useState<'fields' | 'data' | 'mapping' | 'preview'>('fields')
   const [selectedFieldId, setSelectedFieldId] = useState<string | null>(null)
   const [searchTerm, setSearchTerm] = useState('')
-  const [showPreview, setShowPreview] = useState(false)
-  const [previewPage, setPreviewPage] = useState(1)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const { addFile } = useAppStore()
   const { addJob, updateJob } = useJobsStore()
+  const changedFields = formFields.filter(field => !field.readonly && field.value !== field.sourceValue)
 
   useEffect(() => {
-    if (selectedFile) {
-      detectFormFields()
-    }
-  }, [selectedFile])
-
-  const detectFormFields = async () => {
     if (!selectedFile) return
+    let cancelled = false
+    setIsReadingFields(true)
+    setFormFields([])
+    setFieldMappings([])
 
-    try {
-      const detectedFields = await workerManager.detectFormFields(selectedFile.data)
-      const parsedFields: FormField[] = detectedFields.map((field, index) => {
-        const normalizedType = String(field.type || '').toLowerCase()
-        let type: FormField['type'] = 'text'
-
-        if (normalizedType.includes('checkbox')) {
-          type = 'checkbox'
-        } else if (normalizedType.includes('radio')) {
-          type = 'radio'
-        } else if (normalizedType.includes('dropdown') || normalizedType.includes('option')) {
-          type = 'select'
-        } else if (normalizedType.includes('text')) {
-          type = 'text'
-        }
-
-        return {
-          id: field.id || `field-${index + 1}`,
-          name: field.name || `field_${index + 1}`,
-          type,
-          value: '',
-          page: 1,
-          x: 0,
-          y: 0,
-          width: 0,
-          height: 0
-        }
+    void workerManager.detectFormFields(selectedFile.data)
+      .then((fields: FillablePdfField[]) => {
+        if (cancelled) return
+        setFormFields(fields.map(field => ({ ...field, sourceValue: field.value })))
+        setFieldMappings(fields.map(field => ({
+          originalName: field.name, newName: field.name, value: field.value, type: field.type, hidden: false
+        })))
+      })
+      .catch(() => {
+        if (!cancelled) setError('Could not read the form fields. Try another PDF form.')
+      })
+      .finally(() => {
+        if (!cancelled) setIsReadingFields(false)
       })
 
-      setFormFields(parsedFields)
-      
-      // Initialize mappings
-      const mappings: FormFieldMapping[] = parsedFields.map(field => ({
-        originalName: field.name,
-        newName: field.name,
-        value: '',
-        type: field.type,
-        hidden: false
-      }))
-      
-      setFieldMappings(mappings)
-      console.log('Form fields detected:', parsedFields.length)
-      
-    } catch (error) {
-      console.error('Error detecting form fields:', error)
-      setFormFields([])
-      setFieldMappings([])
-    }
-  }
+    return () => { cancelled = true }
+  }, [selectedFile])
 
   const handleFileSelect = async (file: File) => {
-    if (file.type !== 'application/pdf') {
-      alert('Please select a PDF file.')
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+      setError('Choose a PDF form.')
       return
     }
 
+    setError('')
     try {
       const arrayBuffer = await file.arrayBuffer()
       const uint8Array = new Uint8Array(arrayBuffer)
@@ -137,7 +102,7 @@ const FillFormsTool: React.FC = () => {
       console.log('PDF loaded:', fileData.name, `${pageCount} pages`)
     } catch (error) {
       console.error('Error loading PDF:', error)
-      alert('Error loading PDF file. Please try again.')
+      setError('Could not open the PDF. Choose a readable, unlocked PDF form.')
     }
   }
 
@@ -168,7 +133,7 @@ const FillFormsTool: React.FC = () => {
 
   const handleFieldValueChange = (fieldId: string, value: string) => {
     setFormFields(prev => prev.map(field => 
-      field.id === fieldId ? { ...field, value } : field
+        field.id === fieldId && !field.readonly ? { ...field, value } : field
     ))
   }
 
@@ -197,6 +162,7 @@ const FillFormsTool: React.FC = () => {
       
       // Update field values based on mapping
       const updatedFields = formFields.map(field => {
+        if (field.readonly) return field
         const mapping = fieldMappings.find(m => m.originalName === field.name)
         const mappedName = mapping?.newName || field.name
         return {
@@ -206,7 +172,6 @@ const FillFormsTool: React.FC = () => {
       })
       
       setFormFields(updatedFields)
-      console.log('CSV data imported:', importedData)
       
     } catch (error) {
       console.error('Error importing CSV:', error)
@@ -238,8 +203,9 @@ const FillFormsTool: React.FC = () => {
   }
 
   const handleFillForm = async () => {
-    if (!selectedFile || formFields.length === 0) return
+    if (!selectedFile || changedFields.length === 0) return
 
+    setError('')
     setIsProcessing(true)
     const jobId = `fill-forms-${Date.now()}`
     
@@ -257,16 +223,13 @@ const FillFormsTool: React.FC = () => {
 
       updateJob(jobId, { progress: 20 })
 
-      const formData: FillFormData = {}
-      formFields.forEach(field => {
-        if (field.value !== '') {
-          if (field.type === 'checkbox') {
-            formData[field.name] = field.value === 'true' || field.value === 'yes' || field.value === 'on'
-          } else {
-            formData[field.name] = field.value
-          }
-        }
-      })
+      const formData = Object.fromEntries(changedFields.map(field => {
+        if (field.type !== 'checkbox') return [field.name, field.value]
+        const value = field.value.trim().toLowerCase()
+        if (['true', 'yes', 'on', '1'].includes(value)) return [field.name, true]
+        if (['false', 'no', 'off', '0'].includes(value)) return [field.name, false]
+        throw new Error(`Use yes or no for checkbox "${field.name}".`)
+      }))
 
       updateJob(jobId, { progress: 40 })
 
@@ -292,6 +255,12 @@ const FillFormsTool: React.FC = () => {
       } as any
       
       addFile(filledFile)
+      const url = URL.createObjectURL(filledFile.file)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = outputFileName
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 
       updateJob(jobId, {
         status: 'completed',
@@ -299,10 +268,9 @@ const FillFormsTool: React.FC = () => {
         endTime: Date.now()
       })
 
-      console.log('Form filling completed', { formData })
-
     } catch (error) {
       console.error('Error filling form:', error)
+      setError(error instanceof Error ? error.message : 'Could not save the form.')
       updateJob(jobId, {
         status: 'failed',
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -314,7 +282,9 @@ const FillFormsTool: React.FC = () => {
   }
 
   const clearAllFields = () => {
-    setFormFields(prev => prev.map(field => ({ ...field, value: '' })))
+    setFormFields(prev => prev.map(field => field.readonly ? field : {
+      ...field, value: field.type === 'checkbox' ? 'false' : ''
+    }))
     setFillData({})
   }
 
@@ -360,6 +330,7 @@ const FillFormsTool: React.FC = () => {
 
   const renderFieldInput = (field: FormField) => {
     const commonProps = {
+      'aria-label': field.name,
       value: field.value,
       onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
         handleFieldValueChange(field.id, e.target.value),
@@ -414,6 +385,7 @@ const FillFormsTool: React.FC = () => {
           <label className="flex items-center">
             <input
               type="checkbox"
+              aria-label={field.name}
               checked={field.value === 'true'}
               onChange={(e) => handleFieldValueChange(field.id, e.target.checked ? 'true' : 'false')}
               disabled={field.readonly}
@@ -459,7 +431,7 @@ const FillFormsTool: React.FC = () => {
               </button>
               <button
                 onClick={handleFillForm}
-                disabled={isProcessing}
+                disabled={isProcessing || changedFields.length === 0}
                 className="flex items-center px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 {isProcessing ? (
@@ -474,6 +446,7 @@ const FillFormsTool: React.FC = () => {
         </div>
       </div>
 
+      {error && <p role="alert" className="px-6 py-3 text-sm text-red-700 dark:text-red-300">{error}</p>}
       <div className="flex-1 flex overflow-hidden">
         {!selectedFile ? (
           /* File Upload */
@@ -522,10 +495,11 @@ const FillFormsTool: React.FC = () => {
                     { id: 'fields', name: 'Form Fields', count: formFields.length },
                     { id: 'data', name: 'Fill Data', count: Object.keys(fillData).length },
                     { id: 'mapping', name: 'Field Mapping', count: fieldMappings.length },
-                    { id: 'preview', name: 'Preview', count: 0 }
+                    { id: 'preview', name: 'Summary', count: 0 }
                   ].map((tab) => (
                     <button
                       key={tab.id}
+                      aria-pressed={activeTab === tab.id}
                       onClick={() => setActiveTab(tab.id as any)}
                       className={`py-4 px-1 border-b-2 font-medium text-sm ${
                         activeTab === tab.id
@@ -554,25 +528,19 @@ const FillFormsTool: React.FC = () => {
                         <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 w-4 h-4" />
                         <input
                           type="text"
+                          aria-label="Search form fields"
                           value={searchTerm}
                           onChange={(e) => setSearchTerm(e.target.value)}
                           placeholder="Search form fields..."
                           className="w-full pl-10 pr-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700"
                         />
                       </div>
-                      <button
-                        onClick={() => setShowPreview(!showPreview)}
-                        className="flex items-center px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700"
-                      >
-                        <Eye className="w-4 h-4 mr-2" />
-                        {showPreview ? 'Hide' : 'Show'} Preview
-                      </button>
                     </div>
 
                     {/* Fields List */}
                     {filteredFields.length === 0 ? (
                       <div className="text-center py-8 text-gray-500 dark:text-gray-400">
-                        {formFields.length === 0 ? 'No form fields detected' : 'No matching fields found'}
+                        {isReadingFields ? 'Reading form fields...' : formFields.length === 0 ? 'No supported form fields found' : 'No matching fields found'}
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 gap-4">
@@ -606,11 +574,6 @@ const FillFormsTool: React.FC = () => {
                                     )}
                                   </div>
                                   
-                                  <div className="text-sm text-gray-500 dark:text-gray-400 mb-3">
-                                    Page {field.page} • {field.width}×{field.height}px
-                                    {field.placeholder && ` • ${field.placeholder}`}
-                                  </div>
-
                                   {/* Field Input */}
                                   <div className="mt-3">
                                     {renderFieldInput(field)}
@@ -750,12 +713,6 @@ const FillFormsTool: React.FC = () => {
 
                 {activeTab === 'preview' && (
                   <div className="space-y-4">
-                    <div className="bg-yellow-50 dark:bg-yellow-900/20 rounded-lg p-4">
-                      <p className="text-sm text-yellow-700 dark:text-yellow-300">
-                        Preview functionality requires PDF rendering implementation. Currently showing form field data.
-                      </p>
-                    </div>
-
                     <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-6">
                       <h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-4">Form Summary</h3>
                       

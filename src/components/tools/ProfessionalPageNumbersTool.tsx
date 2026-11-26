@@ -3,43 +3,7 @@ import { Upload, Hash, RefreshCw, AlertCircle, Eye, Zap, AlignCenter, AlignLeft,
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
-
-interface PageNumberConfig {
-  format: {
-    style: 'numeric' | 'roman-upper' | 'roman-lower' | 'alpha-upper' | 'alpha-lower' | 'custom'
-    pattern: string // e.g., "Page {n} of {total}", "{n}-{total}"
-    startNumber: number
-    prefix: string
-    suffix: string
-  }
-  position: {
-    location: 'header' | 'footer'
-    alignment: 'left' | 'center' | 'right'
-    marginX: number // horizontal margin from edge
-    marginY: number // vertical margin from edge
-  }
-  styling: {
-    fontSize: number
-    fontFamily: string
-    color: string
-    bold: boolean
-    italic: boolean
-    underline: boolean
-  }
-  pageRange: {
-    type: 'all' | 'range' | 'odd' | 'even' | 'custom'
-    startPage?: number
-    endPage?: number
-    excludePages?: number[]
-    skipFirst?: boolean
-    skipLast?: boolean
-  }
-  advanced: {
-    duplicateHandling: 'skip' | 'replace' | 'append'
-    numberingStyle: 'continuous' | 'restart-each'
-    showOnBlankPages: boolean
-  }
-}
+import { buildPageNumberWorkerOptions, type PageNumberConfig } from '../../lib/pageNumbers'
 
 const FORMAT_STYLES = [
   { id: 'numeric', name: 'Numeric (1, 2, 3)', example: '1, 2, 3' },
@@ -252,25 +216,7 @@ const ProfessionalPageNumbersTool: React.FC = () => {
 
       updateJob(jobId, { progress: 30 })
 
-      // Prepare page number options for the worker
-      const pageNumberOptions = {
-        position: config.position.alignment,
-        fontSize: config.styling.fontSize,
-        fontFamily: config.styling.fontFamily,
-        color: {
-          r: parseInt(config.styling.color.slice(1, 3), 16) / 255,
-          g: parseInt(config.styling.color.slice(3, 5), 16) / 255,
-          b: parseInt(config.styling.color.slice(5, 7), 16) / 255
-        },
-        startPage: config.pageRange.startPage || 1,
-        startNumber: config.format.startNumber,
-        marginX: config.position.marginX,
-        marginY: config.position.marginY,
-        excludeFirstPage: config.pageRange.skipFirst || false,
-        excludeLastPage: config.pageRange.skipLast || false,
-        format: config.format.style,
-        pattern: config.format.pattern
-      }
+      const pageNumberOptions = buildPageNumberWorkerOptions(config, totalPages)
 
       updateJob(jobId, { progress: 60 })
 

@@ -1,11 +1,9 @@
 import { PDFDocument, PDFPage, rgb, degrees } from 'pdf-lib'
 import * as pdfjs from 'pdfjs-dist'
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
+import pdfjsWorkerSrc from 'pdfjs-dist/build/pdf.worker.mjs?url'
 
-pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.mjs',
-  import.meta.url
-).toString()
+pdfjs.GlobalWorkerOptions.workerSrc = pdfjsWorkerSrc
 
 /**
  * PDF processing utilities
@@ -47,12 +45,15 @@ export interface PageInfo {
  * Load PDF document using pdf.js
  */
 export async function loadPDFDocument(data: Uint8Array): Promise<PDFDocumentProxy> {
+  // PDF.js can transfer the buffer, so keep the caller's input reusable.
+  const loadingTask = pdfjs.getDocument({
+    data: data.slice(),
+    standardFontDataUrl: `${import.meta.env.BASE_URL}standard_fonts/`
+  })
   try {
-    // PDF.js can transfer ownership of TypedArray buffers, so clone the input
-    // to keep shared fixture data and app state reusable across operations.
-    const loadingTask = pdfjs.getDocument({ data: data.slice() })
     return await loadingTask.promise
   } catch (error) {
+    await loadingTask.destroy().catch(() => undefined)
     throw new Error(`Failed to load PDF: ${error instanceof Error ? error.message : 'Unknown error'}`)
   }
 }
@@ -73,17 +74,17 @@ export async function getPDFInfo(doc: PDFDocumentProxy): Promise<PDFInfo> {
       keywords: (metadata.info as any)?.Keywords || undefined,
       creator: (metadata.info as any)?.Creator || undefined,
       producer: (metadata.info as any)?.Producer || undefined,
-      creationDate: (metadata.info as any)?.CreationDate ? new Date((metadata.info as any).CreationDate) : undefined,
-      modificationDate: (metadata.info as any)?.ModDate ? new Date((metadata.info as any).ModDate) : undefined,
-      isEncrypted: (doc as any).isEncrypted,
+      creationDate: pdfjs.PDFDateString.toDateObject((metadata.info as any)?.CreationDate) ?? undefined,
+      modificationDate: pdfjs.PDFDateString.toDateObject((metadata.info as any)?.ModDate) ?? undefined,
+      isEncrypted: permissions !== null,
       permissions: permissions ? {
-        printing: !!(permissions[2] & 0x04), // bit 3
-        modifying: !!(permissions[2] & 0x08), // bit 4
-        copying: !!(permissions[2] & 0x10), // bit 5
-        annotating: !!(permissions[2] & 0x20), // bit 6
-        fillingForms: !!(permissions[2] & 0x100), // bit 9
-        contentAccessibility: !!(permissions[2] & 0x200), // bit 10
-        documentAssembly: !!(permissions[2] & 0x400), // bit 11
+        printing: permissions.includes(0x04),
+        modifying: permissions.includes(0x08),
+        copying: permissions.includes(0x10),
+        annotating: permissions.includes(0x20),
+        fillingForms: permissions.includes(0x100),
+        contentAccessibility: permissions.includes(0x200),
+        documentAssembly: permissions.includes(0x400),
       } : undefined
     }
   } catch (error) {
@@ -119,7 +120,7 @@ export async function renderPageToCanvas(
   page: PDFPageProxy,
   canvas: HTMLCanvasElement,
   scale: number = 1,
-  rotation: number = 0
+  rotation: number = page.rotate
 ): Promise<void> {
   const viewport = page.getViewport({ scale, rotation })
   const context = canvas.getContext('2d')

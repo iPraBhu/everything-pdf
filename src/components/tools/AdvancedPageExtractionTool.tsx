@@ -14,7 +14,6 @@ interface ExtractionRule {
 
 interface ExtractionConfig {
   method: 'smart' | 'rules' | 'manual'
-  outputFormat: 'separate' | 'combined' | 'both'
   rules: ExtractionRule[]
   manualPages: string
   smartOptions: {
@@ -28,19 +27,11 @@ interface ExtractionConfig {
     includePageNumbers: boolean
     paddingZeros: boolean
   }
-  advanced: {
-    preserveBookmarks: boolean
-    preserveLinks: boolean
-    preserveAnnotations: boolean
-    optimizeSize: boolean
-  }
 }
 
 const EXTRACTION_PATTERNS = [
   { id: 'chapters', name: 'Chapter Headings', pattern: '^Chapter\\s+\\d+', description: 'Extract by chapter markers' },
-  { id: 'sections', name: 'Section Headers', pattern: '^\\d+\\.\\s+', description: 'Extract by numbered sections' },
-  { id: 'blank-separation', name: 'Blank Page Breaks', pattern: '', description: 'Split at blank pages' },
-  { id: 'page-count', name: 'Fixed Page Count', pattern: '', description: 'Split every N pages' }
+  { id: 'sections', name: 'Section Headers', pattern: '^\\d+\\.\\s+', description: 'Extract by numbered sections' }
 ]
 
 const NAMING_PATTERNS = [
@@ -57,6 +48,13 @@ const AdvancedPageExtractionTool: React.FC = () => {
   const [isProcessing, setIsProcessing] = useState(false)
   const [totalPages, setTotalPages] = useState(0)
   const [bookmarks, setBookmarks] = useState<any[]>([])
+  const [detectedChapters, setDetectedChapters] = useState<Array<{ title: string; page: number }>>([])
+  const [blankPages, setBlankPages] = useState<number[]>([])
+  const [ruleSections, setRuleSections] = useState<Array<{ start: number; end: number; title: string }>>([])
+  const [isAnalyzingRules, setIsAnalyzingRules] = useState(false)
+  const [isAnalyzingDocument, setIsAnalyzingDocument] = useState(false)
+  const analysisVersion = useRef(0)
+  const [ruleAnalysisError, setRuleAnalysisError] = useState('')
   const [preview, setPreview] = useState<string | null>(null)
   const [extractionResults, setExtractionResults] = useState<any[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -66,7 +64,6 @@ const AdvancedPageExtractionTool: React.FC = () => {
 
   const [config, setConfig] = useState<ExtractionConfig>({
     method: 'smart',
-    outputFormat: 'separate',
     rules: [],
     manualPages: '',
     smartOptions: {
@@ -79,12 +76,6 @@ const AdvancedPageExtractionTool: React.FC = () => {
       pattern: '{original}_{section}',
       includePageNumbers: true,
       paddingZeros: true
-    },
-    advanced: {
-      preserveBookmarks: true,
-      preserveLinks: true,
-      preserveAnnotations: false,
-      optimizeSize: false
     }
   })
 
@@ -97,9 +88,11 @@ const AdvancedPageExtractionTool: React.FC = () => {
     setSelectedFile(file)
     setPreview(null)
     setBookmarks([])
+    setDetectedChapters([])
+    setBlankPages([])
+    setRuleSections([])
     setExtractionResults([])
     await generatePreview(file)
-    await analyzePDF(file)
   }
 
   const generatePreview = async (file: File) => {
@@ -108,36 +101,100 @@ const AdvancedPageExtractionTool: React.FC = () => {
       const uint8Array = new Uint8Array(arrayBuffer)
       const { loadPDFDocument, getPageThumbnail } = await import('../../lib/pdf')
       const doc = await loadPDFDocument(uint8Array)
-      const page = await doc.getPage(1)
-      const thumbnail = await getPageThumbnail(page, 200)
-      setPreview(thumbnail)
+      try {
+        const page = await doc.getPage(1)
+        const thumbnail = await getPageThumbnail(page, 200)
+        setPreview(thumbnail)
+      } finally {
+        await doc.destroy()
+      }
     } catch (error) {
       console.error('Error generating preview:', error)
     }
   }
 
   const analyzePDF = async (file: File) => {
+    const version = ++analysisVersion.current
+    setIsAnalyzingDocument(true)
+    let doc: any
     try {
       const arrayBuffer = await file.arrayBuffer()
       const uint8Array = new Uint8Array(arrayBuffer)
       const { loadPDFDocument } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      
+      doc = await loadPDFDocument(uint8Array)
       setTotalPages(doc.numPages)
-      
-      // Try to extract bookmarks (outline)
+      const resolvedBookmarks: Array<{ title: string; page: number; level: number }> = []
+      const visitOutline = async (items: any[], level: number) => {
+        for (const item of items) {
+          if (item.dest) {
+            const destination = typeof item.dest === 'string' ? await doc.getDestination(item.dest) : item.dest
+            if (destination?.[0]) {
+              const pageIndex = await doc.getPageIndex(destination[0])
+              if (pageIndex >= 0 && pageIndex < doc.numPages) {
+                resolvedBookmarks.push({ title: item.title || `Section ${resolvedBookmarks.length + 1}`, page: pageIndex + 1, level })
+              }
+            }
+          }
+          if (item.items?.length) await visitOutline(item.items, level + 1)
+        }
+      }
+
       try {
         const outline = await doc.getOutline()
-        if (outline) {
-          setBookmarks(outline)
-        }
-      } catch (error) {
-        console.log('No bookmarks found')
+        if (outline) await visitOutline(outline, 1)
+      } catch {
+        resolvedBookmarks.length = 0
       }
+
+
+      const chapters: Array<{ title: string; page: number }> = []
+      const detectedBlankPages: number[] = []
+      for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber++) {
+        const page = await doc.getPage(pageNumber)
+        const textContent = await page.getTextContent()
+        const rows = new Map<number, string[]>()
+        for (const item of textContent.items) {
+          if (!('str' in item) || !item.str.trim()) continue
+          const y = Math.round((item as any).transform?.[5] ?? 0)
+          rows.set(y, [...(rows.get(y) || []), item.str.trim()])
+        }
+        const lines = [...rows.entries()].sort((a, b) => b[0] - a[0]).map(([, parts]) => parts.join(' ').trim())
+        const heading = lines.find((line) => /^(chapter|part)\s+(\d+|[ivxlcdm]+)\b/i.test(line))
+        if (heading) chapters.push({ title: heading, page: pageNumber })
+
+        if (config.smartOptions.detectBlankPages) {
+          const imageData = await workerManager.renderPageAsImage(uint8Array, pageNumber - 1, { scale: 0.25 })
+          let isBlank = true
+          for (let index = 0; index < imageData.data.length; index += 4) {
+            if (imageData.data[index + 3] > 8 && (imageData.data[index] < 250 || imageData.data[index + 1] < 250 || imageData.data[index + 2] < 250)) {
+              isBlank = false
+              break
+            }
+          }
+          if (isBlank) detectedBlankPages.push(pageNumber)
+        }
+      }
+      if (version !== analysisVersion.current) return
+      setBookmarks(resolvedBookmarks)
+      setDetectedChapters(chapters)
+      setBlankPages(detectedBlankPages)
     } catch (error) {
+      if (version !== analysisVersion.current) return
       console.error('Error analyzing PDF:', error)
+      setTotalPages(0)
+      setBookmarks([])
+      setDetectedChapters([])
+      setBlankPages([])
+    } finally {
+      if (doc) await doc.destroy()
+      if (version === analysisVersion.current) setIsAnalyzingDocument(false)
     }
   }
+
+  React.useEffect(() => {
+    if (selectedFile) void analyzePDF(selectedFile)
+    return () => { analysisVersion.current += 1 }
+  }, [selectedFile, config.smartOptions.detectBlankPages])
 
   const addExtractionRule = (patternType: string) => {
     const pattern = EXTRACTION_PATTERNS.find(p => p.id === patternType)
@@ -176,49 +233,98 @@ const AdvancedPageExtractionTool: React.FC = () => {
     }))
   }
 
-  const detectSmartExtractionPoints = (): Array<{start: number, end: number, title: string}> => {
-    const sections = []
-    
-    // Use bookmarks if available and enabled
-    if (config.smartOptions.useBookmarks && bookmarks.length > 0) {
-      for (let i = 0; i < bookmarks.length; i++) {
-        const bookmark = bookmarks[i]
-        const nextBookmark = bookmarks[i + 1]
-        
-        const startPage = Math.max(1, bookmark.dest ? (bookmark.dest.pageNumber || 1) : 1)
-        const endPage = nextBookmark 
-          ? Math.min(totalPages, (nextBookmark.dest?.pageNumber || totalPages) - 1)
-          : totalPages
-        
-        if (endPage - startPage + 1 >= config.smartOptions.minPagesPerSection) {
-          sections.push({
-            start: startPage,
-            end: endPage,
-            title: bookmark.title || `Section ${i + 1}`
-          })
+  const findRuleSections = async (pdfData: Uint8Array) => {
+    const activeRules = config.rules.filter((rule) => rule.enabled && rule.config.pattern)
+    if (activeRules.length === 0) return []
+
+    const { loadPDFDocument } = await import('../../lib/pdf')
+    const doc = await loadPDFDocument(pdfData)
+    try {
+      const starts: Array<{ page: number; title: string }> = []
+      for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber++) {
+        const page = await doc.getPage(pageNumber)
+        const textContent = await page.getTextContent()
+        const rows = new Map<number, string[]>()
+        for (const item of textContent.items) {
+          if (!('str' in item) || !item.str.trim()) continue
+          const y = Math.round((item as any).transform?.[5] ?? 0)
+          rows.set(y, [...(rows.get(y) || []), item.str.trim()])
         }
-      }
-    }
-    
-    // If no bookmark sections found, create equal-sized sections
-    if (sections.length === 0) {
-      const sectionSize = Math.max(config.smartOptions.minPagesPerSection, Math.ceil(totalPages / 5))
-      let currentPage = 1
-      let sectionNumber = 1
-      
-      while (currentPage <= totalPages) {
-        const endPage = Math.min(currentPage + sectionSize - 1, totalPages)
-        sections.push({
-          start: currentPage,
-          end: endPage,
-          title: `Section ${sectionNumber}`
+        const lines = [...rows.entries()].sort((a, b) => b[0] - a[0]).map(([, parts]) => parts.join(' ').trim())
+        const rule = activeRules.find((candidate) => {
+          const pattern = new RegExp(candidate.config.pattern, 'i')
+          return lines.some((line) => pattern.test(line))
         })
-        currentPage = endPage + 1
-        sectionNumber++
+        if (rule) starts.push({ page: pageNumber, title: rule.name })
       }
+
+      const uniqueStarts = starts.filter((point, index) => index === 0 || point.page !== starts[index - 1].page)
+      return uniqueStarts.map((point, index) => ({
+        start: point.page,
+        end: uniqueStarts[index + 1] ? uniqueStarts[index + 1].page - 1 : doc.numPages,
+        title: point.title
+      }))
+    } finally {
+      await doc.destroy()
     }
-    
-    return sections
+  }
+
+  React.useEffect(() => {
+    if (config.method !== 'rules' || !selectedFile || config.rules.length === 0) {
+      setRuleSections([])
+      setIsAnalyzingRules(false)
+      setRuleAnalysisError('')
+      return
+    }
+
+    let cancelled = false
+    setIsAnalyzingRules(true)
+    setRuleAnalysisError('')
+    void selectedFile.arrayBuffer()
+      .then((buffer) => findRuleSections(new Uint8Array(buffer)))
+      .then((sections) => {
+        if (!cancelled) setRuleSections(sections)
+      })
+      .catch((error) => {
+        if (!cancelled) setRuleAnalysisError(error instanceof Error ? error.message : 'Unable to analyze text patterns.')
+      })
+      .finally(() => {
+        if (!cancelled) setIsAnalyzingRules(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [config.method, config.rules, selectedFile])
+
+  const detectSmartExtractionPoints = (): Array<{start: number, end: number, title: string}> => {
+    const bookmarkPoints = config.smartOptions.useBookmarks
+      ? bookmarks.filter((bookmark) => bookmark.level === 1).map((bookmark) => ({ page: bookmark.page, title: bookmark.title }))
+      : []
+    const points = [
+          ...bookmarkPoints,
+          ...(config.smartOptions.detectChapters ? detectedChapters : []),
+          ...(config.smartOptions.detectBlankPages
+            ? blankPages.filter((page) => page < totalPages).map((page) => ({ page: page + 1, title: `After blank page ${page}` }))
+            : [])
+        ]
+    const orderedPoints = points
+      .filter((point) => point.page >= 1 && point.page <= totalPages)
+      .sort((a, b) => a.page - b.page)
+      .filter((point, index, ordered) => index === 0 || point.page !== ordered[index - 1].page)
+    if (orderedPoints.length === 0) return []
+
+    const minPages = Math.max(1, config.smartOptions.minPagesPerSection)
+    const starts = [{ page: 1, title: orderedPoints[0].page === 1 ? orderedPoints[0].title : 'Pages before first detected break' }]
+    for (const point of orderedPoints) {
+      if (point.page - starts[starts.length - 1].page >= minPages) starts.push(point)
+    }
+
+    return starts.map((point, index) => ({
+      start: point.page,
+      end: starts[index + 1] ? starts[index + 1].page - 1 : totalPages,
+      title: point.title || `Section ${index + 1}`
+    }))
   }
 
   const parseManualPages = (pageString: string): Array<{start: number, end: number, title: string}> => {
@@ -254,14 +360,24 @@ const AdvancedPageExtractionTool: React.FC = () => {
   const generateFileName = (section: {start: number, end: number, title: string}, index: number): string => {
     const originalName = selectedFile?.name.replace(/\.pdf$/i, '') || 'document'
     const timestamp = new Date().toISOString().slice(0, 10)
-    
-    return config.naming.pattern
+    const includePageRange = config.naming.includePageNumbers
+      && !config.naming.pattern.includes('{start}')
+      && !config.naming.pattern.includes('{end}')
+    const sequence = config.naming.includePageNumbers
+      ? config.naming.paddingZeros ? String(index + 1).padStart(2, '0') : String(index + 1)
+      : ''
+    const pattern = config.naming.pattern.replace(/{n}/g, sequence).replace(/[_-]+$/g, '')
+
+    return pattern
       .replace(/{original}/g, originalName)
       .replace(/{section}/g, section.title.replace(/[^a-zA-Z0-9]/g, '_'))
-      .replace(/{n}/g, config.naming.paddingZeros ? String(index + 1).padStart(2, '0') : String(index + 1))
       .replace(/{start}/g, String(section.start))
       .replace(/{end}/g, String(section.end))
-      .replace(/{timestamp}/g, timestamp) + '.pdf'
+      .replace(/{timestamp}/g, timestamp)
+      .replace(/[_-]{2,}/g, '_')
+      .replace(/[_-]+$/g, '')
+      + (includePageRange ? `_pages_${section.start}-${section.end}` : '')
+      + '.pdf'
   }
 
   const handleExtraction = async () => {
@@ -298,9 +414,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
           sections = parseManualPages(config.manualPages)
           break
         case 'rules':
-          // For now, fall back to smart extraction
-          // In a full implementation, this would analyze content patterns
-          sections = detectSmartExtractionPoints()
+          sections = await findRuleSections(uint8Array)
           break
       }
 
@@ -324,6 +438,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
         updateJob(jobId, { progress: 40 + (i / sections.length) * 50 })
         
         const extractedPDF = await workerManager.extractPages(uint8Array, pageIndices)
+        const extractedPageCount = await workerManager.getPageCount(extractedPDF)
         
         const fileName = generateFileName(section, i)
         const pdfFile = {
@@ -333,7 +448,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
           type: 'application/pdf',
           lastModified: Date.now(),
           file: new File([new Uint8Array(extractedPDF)], fileName, { type: 'application/pdf' }),
-          pageCount: pageIndices.length,
+          pageCount: extractedPageCount,
           data: extractedPDF
         } as any
         
@@ -341,7 +456,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
         results.push({
           section,
           fileName,
-          pageCount: pageIndices.length,
+          pageCount: extractedPageCount,
           size: extractedPDF.byteLength
         })
       }
@@ -375,7 +490,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
       case 'manual':
         return parseManualPages(config.manualPages)
       case 'rules':
-        return detectSmartExtractionPoints() // Simplified for now
+        return ruleSections
       default:
         return []
     }
@@ -422,7 +537,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
           {selectedFile && (
             <button
               onClick={handleExtraction}
-              disabled={isProcessing || !previewExtractionSections().length}
+              disabled={isProcessing || isAnalyzingDocument || isAnalyzingRules || !previewExtractionSections().length}
               className="flex items-center px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               {isProcessing ? (
@@ -430,7 +545,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
               ) : (
                 <Download className="w-4 h-4 mr-2" />
               )}
-              {isProcessing ? 'Processing...' : 'Extract Sections'}
+              {isProcessing ? 'Processing...' : isAnalyzingDocument ? 'Analyzing document...' : 'Extract Sections'}
             </button>
           )}
         </div>
@@ -738,6 +853,15 @@ const AdvancedPageExtractionTool: React.FC = () => {
                           ))}
                         </div>
                       </div>
+                    )}
+                    {isAnalyzingRules && (
+                      <p role="status" className="text-sm text-gray-500 dark:text-gray-400">Checking searchable page text against enabled patterns...</p>
+                    )}
+                    {ruleAnalysisError && (
+                      <p role="alert" className="text-sm text-red-700 dark:text-red-300">{ruleAnalysisError}</p>
+                    )}
+                    {config.rules.length > 0 && !isAnalyzingRules && !ruleAnalysisError && ruleSections.length === 0 && (
+                      <p className="text-sm text-gray-500 dark:text-gray-400">No page headings matched the enabled patterns.</p>
                     )}
                   </div>
                 </div>

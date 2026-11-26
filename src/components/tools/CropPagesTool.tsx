@@ -3,24 +3,15 @@ import { Upload, Crop, Download, RefreshCw, RotateCw, Move, ZoomIn, ZoomOut, Max
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
-
-interface CropArea {
-  x: number
-  y: number
-  width: number
-  height: number
-}
+import { cropAreaToPdfBox, findContentBounds, getPresetCropArea, type CropArea, type CropPreset } from '../../lib/cropDetection'
 
 interface CropOptions {
   mode: 'manual' | 'preset' | 'auto'
-  preset: 'letter' | 'a4' | 'legal' | 'square' | 'golden' | 'custom'
+  preset: CropPreset
   units: 'inches' | 'mm' | 'points' | 'percent'
-  customWidth: number
-  customHeight: number
   applyToPages: 'all' | 'range' | 'odd' | 'even'
   pageRange: string
   removeWhitespace: boolean
-  preserveAspectRatio: boolean
   margin: number
 }
 
@@ -30,12 +21,14 @@ const CropPagesTool: React.FC = () => {
   const [isProcessing, setIsProcessing] = useState(false)
   const [totalPages, setTotalPages] = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
+  const [previewSize, setPreviewSize] = useState<{ width: number; height: number } | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
   const [cropArea, setCropArea] = useState<CropArea>({ x: 0, y: 0, width: 100, height: 100 })
   const [isDragging, setIsDragging] = useState(false)
   const [dragStart, setDragStart] = useState({ x: 0, y: 0 })
   const [zoom, setZoom] = useState(100)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const previewRequest = useRef(0)
+  const [fileError, setFileError] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const { addFile } = useAppStore()
@@ -43,25 +36,18 @@ const CropPagesTool: React.FC = () => {
 
   const [options, setOptions] = useState<CropOptions>({
     mode: 'manual',
-    preset: 'custom',
+    preset: 'letter',
     units: 'percent',
-    customWidth: 100,
-    customHeight: 100,
     applyToPages: 'all',
     pageRange: '1-',
     removeWhitespace: false,
-    preserveAspectRatio: false,
     margin: 0
   })
 
-  const presetDimensions = {
-    letter: { width: 8.5, height: 11, ratio: 8.5/11 },
-    a4: { width: 210, height: 297, ratio: 210/297 },
-    legal: { width: 8.5, height: 14, ratio: 8.5/14 },
-    square: { width: 1, height: 1, ratio: 1 },
-    golden: { width: 1, height: 1.618, ratio: 1/1.618 },
-    custom: { width: 100, height: 100, ratio: 1 }
-  }
+  const isPreset = options.mode === 'preset'
+  const isAutomatic = !isPreset && (options.mode === 'auto' || options.removeWhitespace)
+  const previewCrop = isPreset && previewSize ? getPresetCropArea(previewSize, options.preset) : cropArea
+  const displayedCrop = previewCrop ?? cropArea
 
   const handleFileSelect = async (file: File) => {
     if (file.type !== 'application/pdf') {
@@ -70,37 +56,33 @@ const CropPagesTool: React.FC = () => {
     }
 
     setSelectedFile(file)
-    setPreview(null)
+    setCurrentPage(1)
+    setTotalPages(0)
+    setCropArea({ x: 0, y: 0, width: 100, height: 100 })
     await generatePreview(file, 1)
-    await getTotalPages(file)
   }
 
   const generatePreview = async (file: File, pageNumber: number) => {
+    const request = ++previewRequest.current
+    setPreview(null)
+    setFileError('')
     try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
       const { loadPDFDocument, getPageThumbnail } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      const page = await doc.getPage(pageNumber)
-      const thumbnail = await getPageThumbnail(page, 400)
-      setPreview(thumbnail)
-      
-      // Initialize crop area to full page
-      setCropArea({ x: 0, y: 0, width: 100, height: 100 })
+      const doc = await loadPDFDocument(new Uint8Array(await file.arrayBuffer()))
+      try {
+        const page = await doc.getPage(pageNumber)
+        const thumbnail = await getPageThumbnail(page, 400)
+        if (request !== previewRequest.current) return
+        setPreviewSize(page.getViewport({ scale: 1 }))
+        setTotalPages(doc.numPages)
+        setPreview(thumbnail)
+      } finally {
+        await doc.destroy()
+      }
     } catch (error) {
+      if (request !== previewRequest.current) return
+      setFileError('Could not preview this page. Choose a readable, unlocked PDF.')
       console.error('Error generating preview:', error)
-    }
-  }
-
-  const getTotalPages = async (file: File) => {
-    try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
-      const { loadPDFDocument } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      setTotalPages(doc.numPages)
-    } catch (error) {
-      console.error('Error getting page count:', error)
     }
   }
 
@@ -108,23 +90,6 @@ const CropPagesTool: React.FC = () => {
     if (!selectedFile || newPage < 1 || newPage > totalPages) return
     setCurrentPage(newPage)
     await generatePreview(selectedFile, newPage)
-  }
-
-  const handlePresetChange = (preset: string) => {
-    setOptions(prev => ({ ...prev, preset: preset as any }))
-    
-    if (preset !== 'custom') {
-      const dimensions = presetDimensions[preset as keyof typeof presetDimensions]
-      const centerX = 50 - (dimensions.width * 10) / 2
-      const centerY = 50 - (dimensions.height * 10) / 2
-      
-      setCropArea({
-        x: Math.max(0, centerX),
-        y: Math.max(0, centerY),
-        width: Math.min(100, dimensions.width * 10),
-        height: Math.min(100, dimensions.height * 10)
-      })
-    }
   }
 
   const handleCropAreaChange = (newArea: Partial<CropArea>) => {
@@ -136,18 +101,6 @@ const CropPagesTool: React.FC = () => {
       updated.y = Math.max(0, Math.min(100 - updated.height, updated.y))
       updated.width = Math.max(1, Math.min(100 - updated.x, updated.width))
       updated.height = Math.max(1, Math.min(100 - updated.y, updated.height))
-      
-      // Apply aspect ratio if enabled
-      if (options.preserveAspectRatio && options.preset !== 'custom') {
-        const ratio = presetDimensions[options.preset].ratio
-        updated.height = updated.width / ratio
-        
-        // Adjust if height exceeds bounds
-        if (updated.y + updated.height > 100) {
-          updated.height = 100 - updated.y
-          updated.width = updated.height * ratio
-        }
-      }
       
       return updated
     })
@@ -184,12 +137,21 @@ const CropPagesTool: React.FC = () => {
     setIsDragging(false)
   }
 
+  const detectPageCrop = async (pdfData: Uint8Array, pageNumber: number): Promise<CropArea> => {
+    const imageData = await workerManager.renderPageAsImage(pdfData, pageNumber - 1, { scale: 1 })
+    return findContentBounds(imageData)
+  }
+
   const handleAutoDetectCrop = async () => {
-    // TODO: Implement automatic whitespace detection
-    console.warn('Auto-detect cropping not yet implemented')
-    
-    // Simulate auto-detection by setting a common crop area
-    setCropArea({ x: 10, y: 15, width: 80, height: 70 })
+    if (!selectedFile) return
+
+    try {
+      const pdfData = new Uint8Array(await selectedFile.arrayBuffer())
+      setCropArea(await detectPageCrop(pdfData, currentPage))
+    } catch (error) {
+      console.error('Auto-detect cropping failed:', error)
+      alert(error instanceof Error ? error.message : 'Unable to detect page content')
+    }
   }
 
   const handleResetCrop = () => {
@@ -235,10 +197,13 @@ const CropPagesTool: React.FC = () => {
     }
   }
 
+  const presetDoesNotFitCurrentPage = !previewCrop && getAffectedPages().includes(currentPage)
+
   const handleCropPDF = async () => {
-    if (!selectedFile) return
+    if (!selectedFile || !preview || presetDoesNotFitCurrentPage) return
 
     setIsProcessing(true)
+    setFileError('')
     const jobId = `crop-pages-${Date.now()}`
     
     try {
@@ -259,6 +224,7 @@ const CropPagesTool: React.FC = () => {
       updateJob(jobId, { progress: 30 })
 
       const affectedPages = getAffectedPages()
+      if (!affectedPages.length) throw new Error('Select at least one page to crop.')
       const cropParams = {
         cropArea,
         pages: affectedPages,
@@ -270,38 +236,42 @@ const CropPagesTool: React.FC = () => {
 
       const { loadPDFDocument } = await import('../../lib/pdf')
       const pdfDocument = await loadPDFDocument(uint8Array)
-      const cropBoxes = await Promise.all(affectedPages.map(async (pageNumber) => {
-        const page = await pdfDocument.getPage(pageNumber)
-        const viewport = page.getViewport({ scale: 1 })
+      let cropBoxes
+      try {
+        cropBoxes = await Promise.all(affectedPages.map(async (pageNumber) => {
+          const page = await pdfDocument.getPage(pageNumber)
+          const viewport = page.getViewport({ scale: 1 })
+          if (isPreset) {
+            const presetArea = getPresetCropArea(viewport, options.preset)
+            if (!presetArea) throw new Error(`Page ${pageNumber} is too small for the selected paper size. Choose a smaller preset or a different page range.`)
+            return { pageIndex: pageNumber - 1, ...cropAreaToPdfBox(viewport, presetArea) }
+          }
+          const pageCropArea = isAutomatic ? await detectPageCrop(uint8Array, pageNumber) : cropArea
 
-        const marginX = options.units === 'percent'
-          ? viewport.width * (options.margin / 100)
-          : options.units === 'mm'
-            ? (options.margin / 25.4) * 72
-            : options.units === 'inches'
-              ? options.margin * 72
-              : options.margin
-        const marginY = options.units === 'percent'
-          ? viewport.height * (options.margin / 100)
-          : options.units === 'mm'
-            ? (options.margin / 25.4) * 72
-            : options.units === 'inches'
-              ? options.margin * 72
-              : options.margin
+          if (pageNumber === currentPage && isAutomatic) {
+            setCropArea(pageCropArea)
+          }
 
-        const x = (cropArea.x / 100) * viewport.width + marginX
-        const width = Math.max(1, (cropArea.width / 100) * viewport.width - marginX * 2)
-        const height = Math.max(1, (cropArea.height / 100) * viewport.height - marginY * 2)
-        const y = viewport.height - ((cropArea.y + cropArea.height) / 100) * viewport.height + marginY
+          const marginX = options.units === 'percent'
+            ? viewport.width * (options.margin / 100)
+            : options.units === 'mm'
+              ? (options.margin / 25.4) * 72
+              : options.units === 'inches'
+                ? options.margin * 72
+                : options.margin
+          const marginY = options.units === 'percent'
+            ? viewport.height * (options.margin / 100)
+            : options.units === 'mm'
+              ? (options.margin / 25.4) * 72
+              : options.units === 'inches'
+                ? options.margin * 72
+                : options.margin
 
-        return {
-          pageIndex: pageNumber - 1,
-          x,
-          y,
-          width,
-          height
-        }
-      }))
+          return { pageIndex: pageNumber - 1, ...cropAreaToPdfBox(viewport, pageCropArea, marginX, marginY) }
+        }))
+      } finally {
+        await pdfDocument.destroy()
+      }
 
       const result = await workerManager.submitJob({
         type: 'crop',
@@ -313,6 +283,7 @@ const CropPagesTool: React.FC = () => {
 
       // Create cropped file
       const croppedFileName = selectedFile.name.replace(/\.pdf$/i, '_cropped.pdf')
+      const outputPageCount = await workerManager.getPageCount(result)
       const pdfFile = {
         id: `cropped-${Date.now()}`,
         name: croppedFileName,
@@ -320,7 +291,7 @@ const CropPagesTool: React.FC = () => {
         type: 'application/pdf',
         lastModified: Date.now(),
         file: new File([new Uint8Array(result)], croppedFileName, { type: 'application/pdf' }),
-        pageCount: totalPages,
+        pageCount: outputPageCount,
         data: result
       } as any
       
@@ -336,6 +307,7 @@ const CropPagesTool: React.FC = () => {
 
     } catch (error) {
       console.error('Error cropping PDF:', error)
+      setFileError(error instanceof Error ? error.message : 'Unable to crop this PDF.')
       updateJob(jobId, {
         status: 'failed',
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -387,7 +359,7 @@ const CropPagesTool: React.FC = () => {
           {selectedFile && (
             <button
               onClick={handleCropPDF}
-              disabled={isProcessing}
+              disabled={isProcessing || !preview || presetDoesNotFitCurrentPage}
               className="flex items-center px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               {isProcessing ? (
@@ -404,6 +376,7 @@ const CropPagesTool: React.FC = () => {
       <div className="flex-1 flex overflow-hidden">
         {/* Main Content */}
         <div className="flex-1 overflow-auto p-6 space-y-6">
+          {fileError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{fileError}</p>}
           {/* File Upload */}
           <div
             className={`relative border-2 border-dashed rounded-lg p-6 transition-colors ${
@@ -450,6 +423,7 @@ const CropPagesTool: React.FC = () => {
                     Crop Mode
                   </label>
                   <select
+                    aria-label="Crop mode"
                     value={options.mode}
                     onChange={(e) => setOptions({ ...options, mode: e.target.value as any })}
                     className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
@@ -468,7 +442,8 @@ const CropPagesTool: React.FC = () => {
                     </label>
                     <select
                       value={options.preset}
-                      onChange={(e) => handlePresetChange(e.target.value)}
+                      aria-label="Crop preset"
+                      onChange={(e) => setOptions({ ...options, preset: e.target.value as CropPreset })}
                       className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                     >
                       <option value="letter">Letter (8.5" × 11")</option>
@@ -476,15 +451,22 @@ const CropPagesTool: React.FC = () => {
                       <option value="legal">Legal (8.5" × 14")</option>
                       <option value="square">Square (1:1)</option>
                       <option value="golden">Golden Ratio (1:1.618)</option>
-                      <option value="custom">Custom</option>
                     </select>
+                    <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
+                      The crop is centered on each selected page. Paper sizes follow the page orientation.
+                    </p>
+                    {preview && !previewCrop && (
+                      <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">
+                        This page is too small for the selected paper size.
+                      </p>
+                    )}
                   </div>
                 )}
 
                 {/* Units */}
-                <div>
+                {!isPreset && <div>
                   <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                    Units
+                    Inset units
                   </label>
                   <select
                     value={options.units}
@@ -496,19 +478,20 @@ const CropPagesTool: React.FC = () => {
                     <option value="mm">Millimeters</option>
                     <option value="points">Points</option>
                   </select>
-                </div>
+                </div>}
 
                 {/* Crop Coordinates */}
                 <div className="lg:col-span-2">
                   <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                    Crop Area ({options.units})
+                    Crop Area (%)
                   </label>
                   <div className="grid grid-cols-4 gap-4">
                     <div>
                       <label className="block text-xs text-gray-500 mb-1">X</label>
                       <input
                         type="number"
-                        value={cropArea.x.toFixed(1)}
+                        disabled={isPreset || isAutomatic}
+                        value={displayedCrop.x.toFixed(1)}
                         onChange={(e) => handleCropAreaChange({ x: parseFloat(e.target.value) || 0 })}
                         className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                         min="0"
@@ -520,7 +503,8 @@ const CropPagesTool: React.FC = () => {
                       <label className="block text-xs text-gray-500 mb-1">Y</label>
                       <input
                         type="number"
-                        value={cropArea.y.toFixed(1)}
+                        disabled={isPreset || isAutomatic}
+                        value={displayedCrop.y.toFixed(1)}
                         onChange={(e) => handleCropAreaChange({ y: parseFloat(e.target.value) || 0 })}
                         className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                         min="0"
@@ -532,7 +516,8 @@ const CropPagesTool: React.FC = () => {
                       <label className="block text-xs text-gray-500 mb-1">Width</label>
                       <input
                         type="number"
-                        value={cropArea.width.toFixed(1)}
+                        disabled={isPreset || isAutomatic}
+                        value={displayedCrop.width.toFixed(1)}
                         onChange={(e) => handleCropAreaChange({ width: parseFloat(e.target.value) || 1 })}
                         className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                         min="1"
@@ -544,7 +529,8 @@ const CropPagesTool: React.FC = () => {
                       <label className="block text-xs text-gray-500 mb-1">Height</label>
                       <input
                         type="number"
-                        value={cropArea.height.toFixed(1)}
+                        disabled={isPreset || isAutomatic}
+                        value={displayedCrop.height.toFixed(1)}
                         onChange={(e) => handleCropAreaChange({ height: parseFloat(e.target.value) || 1 })}
                         className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                         min="1"
@@ -589,7 +575,7 @@ const CropPagesTool: React.FC = () => {
                 )}
 
                 {/* Options */}
-                <div className="lg:col-span-2 space-y-3">
+                {!isPreset && <div className="lg:col-span-2 space-y-3">
                   <label className="flex items-center">
                     <input
                       type="checkbox"
@@ -602,21 +588,10 @@ const CropPagesTool: React.FC = () => {
                     </span>
                   </label>
                   
-                  <label className="flex items-center">
-                    <input
-                      type="checkbox"
-                      checked={options.preserveAspectRatio}
-                      onChange={(e) => setOptions({ ...options, preserveAspectRatio: e.target.checked })}
-                      className="mr-2"
-                    />
-                    <span className="text-sm text-gray-700 dark:text-gray-300">
-                      Preserve aspect ratio
-                    </span>
-                  </label>
                   
                   <div>
                     <label className="block text-sm text-gray-700 dark:text-gray-300 mb-1">
-                      Margin: {options.margin}%
+                      Inset: {options.margin} {options.units}
                     </label>
                     <input
                       type="range"
@@ -628,10 +603,10 @@ const CropPagesTool: React.FC = () => {
                       className="w-full"
                     />
                   </div>
-                </div>
+                </div>}
 
                 {/* Action Buttons */}
-                <div className="lg:col-span-2 flex space-x-3">
+                {!isPreset && <div className="lg:col-span-2 flex space-x-3">
                   <button
                     onClick={handleAutoDetectCrop}
                     className="flex items-center px-3 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors"
@@ -647,7 +622,7 @@ const CropPagesTool: React.FC = () => {
                     <RefreshCw className="w-4 h-4 mr-2" />
                     Reset
                   </button>
-                </div>
+                </div>}
               </div>
             </div>
           )}
@@ -699,10 +674,11 @@ const CropPagesTool: React.FC = () => {
             </div>
 
             {/* Preview Area */}
+            <div className="overflow-auto">
             <div 
               className="relative bg-white rounded-lg border border-gray-300 dark:border-gray-600 overflow-hidden cursor-crosshair"
-              style={{ aspectRatio: '3/4' }}
-              onMouseDown={handleMouseDown}
+              style={{ width: `${zoom}%` }}
+              onMouseDown={!isPreset && !isAutomatic ? handleMouseDown : undefined}
               onMouseMove={handleMouseMove}
               onMouseUp={handleMouseUp}
               onMouseLeave={handleMouseUp}
@@ -710,19 +686,18 @@ const CropPagesTool: React.FC = () => {
               <img
                 src={preview}
                 alt="PDF Preview"
-                className="w-full h-full object-contain"
-                style={{ transform: `scale(${zoom / 100})` }}
+                className="block w-full h-auto"
                 draggable={false}
               />
               
               {/* Crop Overlay */}
-              <div
+              {previewCrop && <div
                 className="absolute border-2 border-orange-500 bg-orange-500 bg-opacity-20"
                 style={{
-                  left: `${cropArea.x}%`,
-                  top: `${cropArea.y}%`,
-                  width: `${cropArea.width}%`,
-                  height: `${cropArea.height}%`
+                  left: `${displayedCrop.x}%`,
+                  top: `${displayedCrop.y}%`,
+                  width: `${displayedCrop.width}%`,
+                  height: `${displayedCrop.height}%`
                 }}
               >
                 {/* Corner handles */}
@@ -730,7 +705,7 @@ const CropPagesTool: React.FC = () => {
                 <div className="absolute -top-1 -right-1 w-2 h-2 bg-orange-500 border border-white"></div>
                 <div className="absolute -bottom-1 -left-1 w-2 h-2 bg-orange-500 border border-white"></div>
                 <div className="absolute -bottom-1 -right-1 w-2 h-2 bg-orange-500 border border-white"></div>
-              </div>
+              </div>}
 
               {/* Grid overlay */}
               <div className="absolute inset-0 pointer-events-none">
@@ -742,14 +717,16 @@ const CropPagesTool: React.FC = () => {
               </div>
             </div>
 
+            </div>
+
             {/* Crop Info */}
             <div className="mt-4 space-y-3">
               <div className="bg-white dark:bg-gray-700 rounded-lg p-3">
                 <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Crop Area</h4>
                 <div className="space-y-1 text-xs text-gray-600 dark:text-gray-400">
-                  <div>Position: {cropArea.x.toFixed(1)}%, {cropArea.y.toFixed(1)}%</div>
-                  <div>Size: {cropArea.width.toFixed(1)}% × {cropArea.height.toFixed(1)}%</div>
-                  <div>Aspect Ratio: {(cropArea.width / cropArea.height).toFixed(2)}</div>
+                  <div>Position: {displayedCrop.x.toFixed(1)}%, {displayedCrop.y.toFixed(1)}%</div>
+                  <div>Size: {displayedCrop.width.toFixed(1)}% × {displayedCrop.height.toFixed(1)}%</div>
+                  {previewSize && displayedCrop.height > 0 && <div>Aspect Ratio: {((displayedCrop.width * previewSize.width) / (displayedCrop.height * previewSize.height)).toFixed(2)}</div>}
                 </div>
               </div>
 

@@ -1,23 +1,17 @@
-import React, { useEffect, useState, useCallback, useRef } from 'react'
-import * as pdfjsLib from 'pdfjs-dist'
-import { PDFDocumentProxy } from 'pdfjs-dist'
+import React, { useEffect, useState, useRef } from 'react'
 import { Trash2, Copy, ChevronUp, ChevronDown } from 'lucide-react'
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.mjs',
-  import.meta.url
-).toString()
+import { getPageThumbnail, loadPDFDocument } from '../lib/pdf'
 
 interface PageThumbnail {
   pageNum: number
-  canvas: HTMLCanvasElement
-  selected: boolean
+  image: string
 }
 
 interface PageOrganizerProps {
   file?: File
   className?: string
-  onPagesChange?: (pages: number[]) => void
+  onPagesChange?: (pages: number[]) => Promise<void>
   onSelectionChange?: (selectedPages: number[]) => void
 }
 
@@ -27,243 +21,113 @@ export const PageOrganizer: React.FC<PageOrganizerProps> = ({
   onPagesChange,
   onSelectionChange
 }) => {
-  const containerRef = useRef<HTMLDivElement>(null)
-  const [_pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
+  const [loadedFile, setLoadedFile] = useState<File>()
   const [thumbnails, setThumbnails] = useState<PageThumbnail[]>([])
   const [selectedPages, setSelectedPages] = useState<Set<number>>(new Set())
   const [draggedPage, setDraggedPage] = useState<number | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  const generateThumbnail = useCallback(async (pdfDocument: PDFDocumentProxy, pageNum: number): Promise<PageThumbnail> => {
-    try {
-      const page = await pdfDocument.getPage(pageNum)
-      const scale = 0.3 // Small scale for thumbnails
-      const viewport = page.getViewport({ scale })
-      
-      const canvas = document.createElement('canvas')
-      const context = canvas.getContext('2d')!
-      
-      canvas.height = viewport.height
-      canvas.width = viewport.width
-      canvas.className = 'border border-gray-200 dark:border-gray-700 rounded shadow-sm'
-      
-      const renderContext = {
-        canvasContext: context,
-        viewport: viewport,
-        canvas,
-      }
-      
-      await page.render(renderContext).promise
-      
-      return {
-        pageNum,
-        canvas,
-        selected: false
-      }
-    } catch (err) {
-      console.error(`Error generating thumbnail for page ${pageNum}:`, err)
-      throw err
-    }
-  }, [])
-
-  const loadThumbnails = useCallback(async (pdfFile: File) => {
-    setLoading(true)
-    setError(null)
-    setSelectedPages(new Set())
-    
-    try {
-      const arrayBuffer = await pdfFile.arrayBuffer()
-      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
-      
-      setPdfDoc(pdf)
-      
-      // Generate all thumbnails
-      const thumbnailPromises: Promise<PageThumbnail>[] = []
-      for (let i = 1; i <= pdf.numPages; i++) {
-        thumbnailPromises.push(generateThumbnail(pdf, i))
-      }
-      
-      const generatedThumbnails = await Promise.all(thumbnailPromises)
-      setThumbnails(generatedThumbnails)
-      
-    } catch (err) {
-      console.error('Error loading thumbnails:', err)
-      setError('Failed to load PDF thumbnails')
-    } finally {
-      setLoading(false)
-    }
-  }, [generateThumbnail])
+  const [loadError, setLoadError] = useState('')
+  const [editError, setEditError] = useState('')
+  const [isSaving, setIsSaving] = useState(false)
+  const saving = useRef(false)
 
   useEffect(() => {
-    if (file) {
-      loadThumbnails(file)
-    }
-  }, [file, loadThumbnails])
-
-  const handlePageClick = useCallback((pageNum: number, event: React.MouseEvent) => {
-    const isCtrlOrCmd = event.ctrlKey || event.metaKey
-    const isShift = event.shiftKey
-    
-    setSelectedPages(prev => {
-      const newSelection = new Set(prev)
-      
-      if (isCtrlOrCmd) {
-        // Toggle selection
-        if (newSelection.has(pageNum)) {
-          newSelection.delete(pageNum)
-        } else {
-          newSelection.add(pageNum)
-        }
-      } else if (isShift && prev.size > 0) {
-        // Range selection
-        const lastSelected = Math.max(...Array.from(prev))
-        const start = Math.min(lastSelected, pageNum)
-        const end = Math.max(lastSelected, pageNum)
-        
-        newSelection.clear()
-        for (let i = start; i <= end; i++) {
-          newSelection.add(i)
-        }
-      } else {
-        // Single selection
-        newSelection.clear()
-        newSelection.add(pageNum)
-      }
-      
-      onSelectionChange?.(Array.from(newSelection))
-      return newSelection
-    })
-  }, [onSelectionChange])
-
-  const handleDeleteSelected = useCallback(() => {
-    if (selectedPages.size === 0) return
-    
-    setThumbnails(prev => {
-      const remaining = prev.filter(thumb => !selectedPages.has(thumb.pageNum))
-      // Renumber pages
-      const renumbered = remaining.map((thumb, index) => ({
-        ...thumb,
-        pageNum: index + 1
-      }))
-      
-      onPagesChange?.(renumbered.map(t => t.pageNum))
-      return renumbered
-    })
-    
+    if (!file) return
+    let cancelled = false
     setSelectedPages(new Set())
-  }, [selectedPages, onPagesChange])
+    setLoadError('')
+    setEditError('')
 
-  const handleDuplicateSelected = useCallback(() => {
-    if (selectedPages.size === 0) return
-    
-    setThumbnails(prev => {
-      const newThumbnails = [...prev]
-      const selectedArray = Array.from(selectedPages).sort((a, b) => a - b)
-      
-      // Insert duplicates after their originals
-      selectedArray.reverse().forEach(pageNum => {
-        const originalIndex = newThumbnails.findIndex(t => t.pageNum === pageNum)
-        if (originalIndex !== -1) {
-          const duplicate = {
-            ...newThumbnails[originalIndex],
-            pageNum: newThumbnails.length + 1, // Temporary number
-            canvas: newThumbnails[originalIndex].canvas.cloneNode(true) as HTMLCanvasElement
+    const load = async () => {
+      try {
+        const document = await loadPDFDocument(new Uint8Array(await file.arrayBuffer()))
+        try {
+          const images: PageThumbnail[] = []
+          for (let pageNum = 1; pageNum <= document.numPages && !cancelled; pageNum++) {
+            images.push({ pageNum, image: await getPageThumbnail(await document.getPage(pageNum)) })
           }
-          newThumbnails.splice(originalIndex + 1, 0, duplicate)
+          if (!cancelled) setThumbnails(images)
+        } finally {
+          await document.destroy()
         }
-      })
-      
-      // Renumber all pages
-      const renumbered = newThumbnails.map((thumb, index) => ({
-        ...thumb,
-        pageNum: index + 1
-      }))
-      
-      onPagesChange?.(renumbered.map(t => t.pageNum))
-      return renumbered
-    })
-    
-    setSelectedPages(new Set())
-  }, [selectedPages, onPagesChange])
-
-  const handleMovePages = useCallback((direction: 'up' | 'down') => {
-    if (selectedPages.size === 0) return
-    
-    setThumbnails(prev => {
-      const newThumbnails = [...prev]
-      const selectedArray = Array.from(selectedPages).sort((a, b) => 
-        direction === 'up' ? a - b : b - a
-      )
-      
-      selectedArray.forEach(pageNum => {
-        const currentIndex = newThumbnails.findIndex(t => t.pageNum === pageNum)
-        if (currentIndex === -1) return
-        
-        const newIndex = direction === 'up' 
-          ? Math.max(0, currentIndex - 1)
-          : Math.min(newThumbnails.length - 1, currentIndex + 1)
-        
-        if (newIndex !== currentIndex) {
-          const [moved] = newThumbnails.splice(currentIndex, 1)
-          newThumbnails.splice(newIndex, 0, moved)
+      } catch (error) {
+        if (!cancelled) {
+          console.error('Error loading thumbnails:', error)
+          setLoadError('Could not load page thumbnails. Reopen a readable PDF to try again.')
         }
-      })
-      
-      // Renumber pages
-      const renumbered = newThumbnails.map((thumb, index) => ({
-        ...thumb,
-        pageNum: index + 1
-      }))
-      
-      onPagesChange?.(renumbered.map(t => t.pageNum))
-      return renumbered
-    })
-  }, [selectedPages, onPagesChange])
-
-  const handleDragStart = useCallback((pageNum: number, event: React.DragEvent) => {
-    setDraggedPage(pageNum)
-    event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.setData('text/plain', pageNum.toString())
-  }, [])
-
-  const handleDragOver = useCallback((event: React.DragEvent) => {
-    event.preventDefault()
-    event.dataTransfer.dropEffect = 'move'
-  }, [])
-
-  const handleDrop = useCallback((targetPageNum: number, event: React.DragEvent) => {
-    event.preventDefault()
-    
-    if (draggedPage === null || draggedPage === targetPageNum) {
-      setDraggedPage(null)
-      return
-    }
-    
-    setThumbnails(prev => {
-      const newThumbnails = [...prev]
-      const draggedIndex = newThumbnails.findIndex(t => t.pageNum === draggedPage)
-      const targetIndex = newThumbnails.findIndex(t => t.pageNum === targetPageNum)
-      
-      if (draggedIndex !== -1 && targetIndex !== -1) {
-        const [draggedThumb] = newThumbnails.splice(draggedIndex, 1)
-        newThumbnails.splice(targetIndex, 0, draggedThumb)
-        
-        // Renumber pages
-        const renumbered = newThumbnails.map((thumb, index) => ({
-          ...thumb,
-          pageNum: index + 1
-        }))
-        
-        onPagesChange?.(renumbered.map(t => t.pageNum))
-        return renumbered
+      } finally {
+        if (!cancelled) setLoadedFile(file)
       }
-      
-      return prev
-    })
-    
+    }
+    void load()
+    return () => { cancelled = true }
+  }, [file])
+
+  const handlePageClick = (pageNum: number, event: React.MouseEvent) => {
+    if (isSaving) return
+    const next = new Set(selectedPages)
+    if (event.ctrlKey || event.metaKey) {
+      if (next.has(pageNum)) next.delete(pageNum)
+      else next.add(pageNum)
+    } else if (event.shiftKey && next.size) {
+      const anchor = Math.max(...next)
+      next.clear()
+      for (let page = Math.min(anchor, pageNum); page <= Math.max(anchor, pageNum); page++) next.add(page)
+    } else {
+      next.clear()
+      next.add(pageNum)
+    }
+    setSelectedPages(next)
+    onSelectionChange?.([...next])
+  }
+
+  const applyPageOrder = async (pages: number[]) => {
+    if (!onPagesChange || saving.current || !pages.length) return
+    if (pages.length === thumbnails.length && pages.every((page, index) => page === index + 1)) return
+    saving.current = true
+    setIsSaving(true)
+    setEditError('')
+    try {
+      await onPagesChange(pages.map(page => page - 1))
+    } catch (error) {
+      console.error('Error updating PDF pages:', error)
+      setEditError('Could not update this PDF. Your current file is still available.')
+    } finally {
+      saving.current = false
+      setIsSaving(false)
+    }
+  }
+
+  const handleDeleteSelected = () => {
+    void applyPageOrder(thumbnails.map(page => page.pageNum).filter(page => !selectedPages.has(page)))
+  }
+
+  const handleDuplicateSelected = () => {
+    void applyPageOrder(thumbnails.flatMap(({ pageNum }) => selectedPages.has(pageNum) ? [pageNum, pageNum] : [pageNum]))
+  }
+
+  const handleMovePages = (direction: 'up' | 'down') => {
+    const pages = thumbnails.map(page => page.pageNum)
+    const movement = direction === 'up' ? -1 : 1
+    const start = movement < 0 ? 1 : pages.length - 2
+    for (let index = start; index >= 0 && index < pages.length; index -= movement) {
+      const target = index + movement
+      if (target >= 0 && target < pages.length && selectedPages.has(pages[index]) && !selectedPages.has(pages[target])) {
+        [pages[index], pages[target]] = [pages[target], pages[index]]
+      }
+    }
+    void applyPageOrder(pages)
+  }
+
+  const handleDrop = (targetPage: number, event: React.DragEvent) => {
+    event.preventDefault()
+    const page = draggedPage
     setDraggedPage(null)
-  }, [draggedPage, onPagesChange])
+    if (page === null || page === targetPage) return
+    const pages = thumbnails.map(item => item.pageNum)
+    pages.splice(page - 1, 1)
+    pages.splice(targetPage - 1, 0, page)
+    void applyPageOrder(pages)
+  }
 
   if (!file) {
     return (
@@ -276,10 +140,10 @@ export const PageOrganizer: React.FC<PageOrganizerProps> = ({
     )
   }
 
-  if (loading) {
+  if (loadedFile !== file) {
     return (
       <div className={`flex items-center justify-center h-full bg-gray-50 dark:bg-gray-900 ${className}`}>
-        <div className="text-center">
+        <div role="status" className="text-center">
           <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto mb-2"></div>
           <div className="text-gray-600 dark:text-gray-300">Loading page thumbnails...</div>
         </div>
@@ -287,12 +151,12 @@ export const PageOrganizer: React.FC<PageOrganizerProps> = ({
     )
   }
 
-  if (error) {
+  if (loadError) {
     return (
       <div className={`flex items-center justify-center h-full bg-gray-50 dark:bg-gray-900 ${className}`}>
-        <div className="text-center">
+        <div role="alert" className="text-center">
           <div className="text-red-500 text-lg mb-2">Error</div>
-          <div className="text-gray-600 dark:text-gray-300">{error}</div>
+          <div className="text-gray-600 dark:text-gray-300">{loadError}</div>
         </div>
       </div>
     )
@@ -307,38 +171,38 @@ export const PageOrganizer: React.FC<PageOrganizerProps> = ({
             {selectedPages.size > 0 ? `${selectedPages.size} page(s) selected` : `${thumbnails.length} pages`}
           </span>
         </div>
-        
+
         <div className="flex items-center space-x-2">
           <button
             onClick={() => handleMovePages('up')}
-            disabled={selectedPages.size === 0}
+            disabled={isSaving || !onPagesChange || selectedPages.size === 0}
             className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-50 disabled:cursor-not-allowed"
             title="Move up"
           >
             <ChevronUp className="w-4 h-4" />
           </button>
-          
+
           <button
             onClick={() => handleMovePages('down')}
-            disabled={selectedPages.size === 0}
+            disabled={isSaving || !onPagesChange || selectedPages.size === 0}
             className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-50 disabled:cursor-not-allowed"
             title="Move down"
           >
             <ChevronDown className="w-4 h-4" />
           </button>
-          
+
           <button
             onClick={handleDuplicateSelected}
-            disabled={selectedPages.size === 0}
+            disabled={isSaving || !onPagesChange || selectedPages.size === 0}
             className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-50 disabled:cursor-not-allowed"
             title="Duplicate"
           >
             <Copy className="w-4 h-4" />
           </button>
-          
+
           <button
             onClick={handleDeleteSelected}
-            disabled={selectedPages.size === 0}
+            disabled={isSaving || !onPagesChange || selectedPages.size === 0 || selectedPages.size === thumbnails.length}
             className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-50 disabled:cursor-not-allowed text-red-600 dark:text-red-400"
             title="Delete"
           >
@@ -347,14 +211,19 @@ export const PageOrganizer: React.FC<PageOrganizerProps> = ({
         </div>
       </div>
 
+      {isSaving && <p role="status" className="px-3 py-2 text-sm">Updating PDF pages...</p>}
+      {editError && <p role="alert" className="px-3 py-2 text-sm text-red-700 dark:text-red-300">{editError}</p>}
+
       {/* Thumbnails Grid */}
-      <div 
-        ref={containerRef}
+      <div
         className="flex-1 overflow-auto p-4"
       >
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
+        <div className="grid grid-cols-2 gap-4">
           {thumbnails.map((thumbnail) => (
-            <div
+            <button
+              type="button"
+              aria-label={`Select page ${thumbnail.pageNum}`}
+              aria-pressed={selectedPages.has(thumbnail.pageNum)}
               key={thumbnail.pageNum}
               className={`relative group cursor-pointer rounded-lg border-2 transition-all duration-200 ${
                 selectedPages.has(thumbnail.pageNum)
@@ -362,33 +231,30 @@ export const PageOrganizer: React.FC<PageOrganizerProps> = ({
                   : 'border-transparent hover:border-gray-300 dark:hover:border-gray-600'
               } ${draggedPage === thumbnail.pageNum ? 'opacity-50' : ''}`}
               onClick={(e) => handlePageClick(thumbnail.pageNum, e)}
-              draggable
-              onDragStart={(e) => handleDragStart(thumbnail.pageNum, e)}
-              onDragOver={handleDragOver}
+              draggable={!isSaving && !!onPagesChange}
+              onDragStart={(event) => {
+                setDraggedPage(thumbnail.pageNum)
+                event.dataTransfer.effectAllowed = 'move'
+                event.dataTransfer.setData('text/plain', String(thumbnail.pageNum))
+              }}
+              onDragEnd={() => setDraggedPage(null)}
+              onDragOver={(event) => event.preventDefault()}
               onDrop={(e) => handleDrop(thumbnail.pageNum, e)}
             >
               <div className="p-2">
-                <div
-                  ref={(el) => {
-                    if (el && el.firstChild !== thumbnail.canvas) {
-                      el.innerHTML = ''
-                      el.appendChild(thumbnail.canvas)
-                    }
-                  }}
-                  className="w-full h-auto"
-                />
+                <img src={thumbnail.image} alt="" className="mx-auto max-w-full rounded border" />
                 <div className="text-center text-xs text-gray-600 dark:text-gray-400 mt-1">
                   Page {thumbnail.pageNum}
                 </div>
               </div>
-              
+
               {/* Selection indicator */}
               {selectedPages.has(thumbnail.pageNum) && (
                 <div className="absolute top-1 right-1 w-5 h-5 bg-blue-500 rounded-full flex items-center justify-center">
                   <div className="w-3 h-3 bg-white rounded-full"></div>
                 </div>
               )}
-            </div>
+            </button>
           ))}
         </div>
       </div>
@@ -396,7 +262,7 @@ export const PageOrganizer: React.FC<PageOrganizerProps> = ({
       {/* Instructions */}
       <div className="p-3 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900">
         <div className="text-xs text-gray-500 dark:text-gray-400 text-center">
-          Click to select • Ctrl+Click for multiple • Shift+Click for range • Drag to reorder
+          Select pages with a click or Space. Use Ctrl+Click for multiple pages, Shift+Click for a range, or drag to reorder.
         </div>
       </div>
     </div>

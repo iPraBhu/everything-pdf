@@ -1,8 +1,9 @@
-import React, { useState, useRef } from 'react'
+import React, { useEffect, useState, useRef } from 'react'
 import { Upload, Scissors, Download, RefreshCw, AlertCircle, Eye, Settings, Plus, X } from 'lucide-react'
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
+import { splitPdfByMaxSize, type SizeLimitedPdfPart } from '../../lib/splitBySize'
 
 interface SplitOptions {
   mode: 'pages' | 'size' | 'ranges'
@@ -19,60 +20,103 @@ const SplitTool: React.FC = () => {
     mode: 'pages',
     pagesPerFile: 1,
     maxFileSize: 10,
-    customRanges: ['1-5', '6-10']
+    customRanges: ['1']
   })
+  const [fileError, setFileError] = useState('')
   const [preview, setPreview] = useState<string | null>(null)
   const [totalPages, setTotalPages] = useState<number>(0)
+  const [sizeSplitPlan, setSizeSplitPlan] = useState<{ file: File; maxBytes: number; parts: SizeLimitedPdfPart[] } | null>(null)
+  const [isSizeAnalyzing, setIsSizeAnalyzing] = useState(false)
+  const [sizeAnalysisError, setSizeAnalysisError] = useState('')
   
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { addFile } = useAppStore()
   const { addJob, updateJob } = useJobsStore()
 
-  const handleFileSelect = async (file: File) => {
-    if (file.type === 'application/pdf') {
-      setSelectedFile(file)
-      await generatePreview(file)
-      await getTotalPages(file)
+  useEffect(() => {
+    if (options.mode !== 'size' || !selectedFile || !totalPages) {
+      setSizeSplitPlan(null)
+      setIsSizeAnalyzing(false)
+      setSizeAnalysisError('')
+      return
     }
-  }
 
-  const generatePreview = async (file: File) => {
-    try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
-      const { loadPDFDocument, getPageThumbnail } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      const page = await doc.getPage(1)
-      const thumbnail = await getPageThumbnail(page, 150)
-      setPreview(thumbnail)
-    } catch (error) {
-      console.error('Error generating preview:', error)
-    }
-  }
+    let cancelled = false
+    const maxBytes = options.maxFileSize * 1024 * 1024
+    setSizeSplitPlan(null)
+    setIsSizeAnalyzing(true)
+    setSizeAnalysisError('')
 
-  const getTotalPages = async (file: File) => {
-    try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
-      const { loadPDFDocument, getPDFInfo } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      const info = await getPDFInfo(doc)
-      setTotalPages(info.pageCount)
-    } catch (error) {
-      console.error('Error getting PDF info:', error)
+    void selectedFile.arrayBuffer()
+      .then((buffer) => splitPdfByMaxSize(new Uint8Array(buffer), totalPages, maxBytes))
+      .then((parts) => {
+        if (!cancelled) setSizeSplitPlan({ file: selectedFile, maxBytes, parts })
+      })
+      .catch((error) => {
+        if (!cancelled) setSizeAnalysisError(error instanceof Error ? error.message : 'Unable to calculate size-limited splits.')
+      })
+      .finally(() => {
+        if (!cancelled) setIsSizeAnalyzing(false)
+      })
+
+    return () => {
+      cancelled = true
     }
+  }, [options.mode, options.maxFileSize, selectedFile, totalPages])
+
+  useEffect(() => {
+    if (!selectedFile) return
+
+    let cancelled = false
+    const loadFile = async () => {
+      try {
+        const { loadPDFDocument, getPageThumbnail } = await import('../../lib/pdf')
+        const doc = await loadPDFDocument(new Uint8Array(await selectedFile.arrayBuffer()))
+        try {
+          if (cancelled) return
+          if (doc.numPages < 1) throw new Error('PDF has no pages.')
+          setTotalPages(doc.numPages)
+          try {
+            const thumbnail = await getPageThumbnail(await doc.getPage(1), 150)
+            if (!cancelled) setPreview(thumbnail)
+          } catch (error) {
+            console.error('Error generating preview:', error)
+          }
+        } finally {
+          await doc.destroy()
+        }
+      } catch (error) {
+        if (cancelled) return
+        setTotalPages(0)
+        setFileError('Could not open this PDF. Choose a readable, unlocked PDF.')
+        console.error('Error opening PDF:', error)
+      }
+    }
+    void loadFile()
+    return () => { cancelled = true }
+  }, [selectedFile])
+
+  const handleFileSelect = (file: File) => {
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+      setFileError('Choose a PDF file.')
+      return
+    }
+    if (file.size > 100 * 1024 * 1024) {
+      setFileError('Choose a PDF no larger than 100 MB.')
+      return
+    }
+    setFileError('')
+    setPreview(null)
+    setTotalPages(0)
+    setSelectedFile(file)
   }
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
     setIsDragOver(false)
     
-    const droppedFiles = Array.from(e.dataTransfer.files)
-    const pdfFile = droppedFiles.find(file => file.type === 'application/pdf')
-    
-    if (pdfFile) {
-      handleFileSelect(pdfFile)
-    }
+    const file = e.dataTransfer.files[0]
+    if (file) handleFileSelect(file)
   }
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -113,11 +157,26 @@ const SplitTool: React.FC = () => {
     }))
   }
 
+  const customRanges = options.customRanges.map((range) => {
+    const match = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(range.trim())
+    if (!match) return null
+    const startPage = Number(match[1])
+    const endPage = Number(match[2] ?? match[1])
+    if (startPage < 1 || endPage < startPage || endPage > totalPages) return null
+    return { startPage, endPage }
+  })
+  const validCustomRanges = customRanges.filter(range => range !== null)
+  const invalidRanges = validCustomRanges.length === 0 || validCustomRanges.length !== customRanges.length
+  const invalidPageCount = options.pagesPerFile < 1 || options.pagesPerFile > totalPages
+  const invalidSplit = !totalPages || (options.mode === 'ranges' && invalidRanges) ||
+    (options.mode === 'pages' && invalidPageCount)
+
   const calculateSplitInfo = () => {
     if (!totalPages) return { files: 0, ranges: [] }
 
     switch (options.mode) {
       case 'pages':
+        if (invalidPageCount) return { files: 0, ranges: [] }
         return {
           files: Math.ceil(totalPages / options.pagesPerFile),
           ranges: Array.from({ length: Math.ceil(totalPages / options.pagesPerFile) }, (_, i) => {
@@ -127,21 +186,19 @@ const SplitTool: React.FC = () => {
           })
         }
       case 'size':
-        // Simplified calculation - actual implementation would analyze PDF content
-        const estimatedFilesForSize = Math.ceil(totalPages / 10) // Rough estimate
+        if (!sizeSplitPlan || sizeSplitPlan.file !== selectedFile || sizeSplitPlan.maxBytes !== options.maxFileSize * 1024 * 1024) {
+          return { files: 0, ranges: [] }
+        }
         return {
-          files: estimatedFilesForSize,
-          ranges: Array.from({ length: estimatedFilesForSize }, (_, i) => {
-            const pagesPerGroup = Math.ceil(totalPages / estimatedFilesForSize)
-            const start = i * pagesPerGroup + 1
-            const end = Math.min((i + 1) * pagesPerGroup, totalPages)
-            return `${start}-${end}`
-          })
+          files: sizeSplitPlan.parts.length,
+          ranges: sizeSplitPlan.parts.map((part) => `${part.startPage}-${part.endPage}`)
         }
       case 'ranges':
         return {
-          files: options.customRanges.length,
-          ranges: options.customRanges
+          files: invalidRanges ? 0 : validCustomRanges.length,
+          ranges: invalidRanges ? [] : validCustomRanges.map(({ startPage, endPage }) =>
+            startPage === endPage ? String(startPage) : `${startPage}-${endPage}`
+          )
         }
       default:
         return { files: 0, ranges: [] }
@@ -149,79 +206,76 @@ const SplitTool: React.FC = () => {
   }
 
   const handleSplit = async () => {
-    if (!selectedFile || totalPages === 0) return
+    if (!selectedFile || invalidSplit) return
 
     setIsProcessing(true)
+    const jobId = `split-${Date.now()}`
+
+    addJob({
+      id: jobId,
+      type: 'split',
+      name: 'Split PDF',
+      status: 'running',
+      progress: { current: 0, total: 100, message: 'Splitting PDF...' },
+      startTime: Date.now(),
+      cancellable: true,
+      fileIds: [selectedFile.name]
+    })
     
     try {
       const arrayBuffer = await selectedFile.arrayBuffer()
       const uint8Array = new Uint8Array(arrayBuffer)
-      
-      const jobId = `split-${Date.now()}`
-      addJob({
-        id: jobId,
-        type: 'split',
-        name: 'Split PDF',
-        status: 'running',
-        progress: { current: 0, total: 100, message: 'Splitting PDF...' },
-        startTime: Date.now(),
-        cancellable: true,
-        fileIds: [selectedFile.name]
-      })
 
-      // Calculate split points based on mode
-      let splitPoints: number[] = []
-      
-      switch (options.mode) {
-        case 'pages':
-          for (let i = options.pagesPerFile; i < totalPages; i += options.pagesPerFile) {
-            splitPoints.push(i)
-          }
-          break
-        case 'size':
-          // Simplified - split into equal parts
-          const parts = Math.ceil(totalPages / 10)
-          for (let i = 1; i < parts; i++) {
-            splitPoints.push(Math.floor((totalPages * i) / parts))
-          }
-          break
-        case 'ranges':
-          // Parse custom ranges to get split points
-          const ranges = options.customRanges.map(range => {
-            const [start, end] = range.split('-').map(n => parseInt(n.trim()))
-            return { start: start || 1, end: end || start || 1 }
-          })
-          ranges.sort((a, b) => a.start - b.start)
-          for (let i = 0; i < ranges.length - 1; i++) {
-            splitPoints.push(ranges[i].end)
-          }
-          break
+      let outputs: SizeLimitedPdfPart[]
+      if (options.mode === 'size') {
+        const maxBytes = options.maxFileSize * 1024 * 1024
+        const plan = sizeSplitPlan?.file === selectedFile && sizeSplitPlan.maxBytes === maxBytes
+          ? sizeSplitPlan.parts
+          : await splitPdfByMaxSize(uint8Array, totalPages, maxBytes)
+        outputs = plan
+      } else {
+        const ranges = options.mode === 'pages'
+          ? Array.from({ length: Math.ceil(totalPages / options.pagesPerFile) }, (_, index) => ({
+              startPage: index * options.pagesPerFile + 1,
+              endPage: Math.min((index + 1) * options.pagesPerFile, totalPages)
+            }))
+          : validCustomRanges
+
+        if (ranges.length === 0) throw new Error('Add at least one valid page range.')
+        outputs = await Promise.all(ranges.map(async (range) => ({
+          ...range,
+          data: await workerManager.extractPages(
+            uint8Array,
+            Array.from({ length: range.endPage - range.startPage + 1 }, (_, index) => range.startPage - 1 + index)
+          )
+        })))
       }
 
-      const results = await workerManager.splitPDF(uint8Array, splitPoints)
-      
-      // Create new files for each split result
-      const splitInfo = calculateSplitInfo()
-      for (let i = 0; i < results.length; i++) {
-        const blob = new Blob([new Uint8Array(results[i])], { type: 'application/pdf' })
-        const fileName = selectedFile.name.replace(/\.pdf$/i, `_part_${i + 1}_${splitInfo.ranges[i] || (i + 1)}.pdf`)
-        
+      for (let i = 0; i < outputs.length; i++) {
+        const output = outputs[i]
+        const rangeLabel = `${output.startPage}-${output.endPage}`
+        const fileName = selectedFile.name.replace(/\.pdf$/i, `_part_${i + 1}_${rangeLabel}.pdf`)
+        const blob = new Blob([new Uint8Array(output.data)], { type: 'application/pdf' })
+        const outputPageCount = await workerManager.getPageCount(output.data)
+        if (outputPageCount !== output.endPage - output.startPage + 1) {
+          throw new Error(`Output ${i + 1} contains an unexpected number of pages.`)
+        }
+
         addFile({
-          id: `split-${Date.now()}-${i}`,
+          id: `${jobId}-${i}`,
           name: fileName,
           size: blob.size,
-          pageCount: splitInfo.ranges[i] ? splitInfo.ranges[i].split('-').length : 1,
-          data: new Uint8Array(await blob.arrayBuffer()),
+          pageCount: outputPageCount,
+          data: output.data,
           lastModified: Date.now()
         })
-        
-        // Download each split file
+
         const url = URL.createObjectURL(blob)
         const a = document.createElement('a')
         a.href = url
         a.download = fileName
         a.click()
-        URL.revokeObjectURL(url)
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       }
       
       // Update job status
@@ -233,7 +287,7 @@ const SplitTool: React.FC = () => {
 
     } catch (error) {
       console.error('Error splitting PDF:', error)
-      updateJob(`split-error-${Date.now()}`, {
+      updateJob(jobId, {
         status: 'failed',
         progress: { current: 0, total: 100, message: 'Split failed' },
         endTime: Date.now(),
@@ -313,7 +367,8 @@ const SplitTool: React.FC = () => {
                         </p>
                       </div>
                       <button
-                        onClick={() => setSelectedFile(null)}
+                        aria-label="Remove selected PDF"
+                        onClick={() => { setSelectedFile(null); setFileError(''); setTotalPages(0); setPreview(null) }}
                         className="text-gray-400 hover:text-red-600"
                       >
                         ×
@@ -321,6 +376,7 @@ const SplitTool: React.FC = () => {
                     </div>
                   </div>
                 )}
+                {fileError && <p role="alert" className="mt-3 text-sm text-red-700 dark:text-red-300">{fileError}</p>}
               </div>
 
               {/* Split Options */}
@@ -394,10 +450,15 @@ const SplitTool: React.FC = () => {
                         type="number"
                         min="1"
                         max={totalPages || 100}
+                        aria-label="Pages per file"
+                        aria-invalid={!!totalPages && invalidPageCount}
                         value={options.pagesPerFile}
                         onChange={(e) => setOptions({ ...options, pagesPerFile: parseInt(e.target.value) || 1 })}
                         className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-green-500"
                       />
+                      {!!totalPages && invalidPageCount && (
+                        <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">Enter 1 to {totalPages} pages per file.</p>
+                      )}
                     </div>
                   )}
 
@@ -408,6 +469,7 @@ const SplitTool: React.FC = () => {
                       </label>
                       <input
                         type="number"
+                        aria-label="Max file size (MB)"
                         min="1"
                         max="100"
                         value={options.maxFileSize}
@@ -436,12 +498,15 @@ const SplitTool: React.FC = () => {
                           <div key={index} className="flex items-center space-x-2">
                             <input
                               type="text"
+                              aria-label={`Page range ${index + 1}`}
+                              aria-invalid={!!totalPages && customRanges[index] === null}
                               value={range}
                               onChange={(e) => updateCustomRange(index, e.target.value)}
                               placeholder="e.g., 1-5 or 10"
                               className="flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-green-500"
                             />
                             <button
+                              aria-label={`Remove page range ${index + 1}`}
                               onClick={() => removeCustomRange(index)}
                               className="p-2 text-gray-400 hover:text-red-600"
                             >
@@ -451,8 +516,13 @@ const SplitTool: React.FC = () => {
                         ))}
                       </div>
                       <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-                        Examples: "1-5", "6-10", "15" (single page)
+                        Enter a single page (1) or a range (1-3). Each entry creates one file.
                       </p>
+                      {!!totalPages && invalidRanges && (
+                        <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">
+                          {customRanges.length ? `Use pages 1 through ${totalPages}, with the start before or equal to the end.` : 'Add at least one page range.'}
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -493,14 +563,20 @@ const SplitTool: React.FC = () => {
                           <div>
                             <ul className="text-sm text-gray-600 dark:text-gray-400 space-y-1 mb-3">
                               <li>• Input pages: {totalPages}</li>
-                              <li>• Output files: {splitInfo.files}</li>
+                              <li>• Output files: {isSizeAnalyzing ? 'Calculating...' : splitInfo.files}</li>
                               <li>• Split mode: {options.mode}</li>
                             </ul>
+                            {sizeAnalysisError && options.mode === 'size' && (
+                              <p role="alert" className="text-sm text-red-700 dark:text-red-300 mb-3">{sizeAnalysisError}</p>
+                            )}
                             <div>
                               <p className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">File ranges:</p>
                               <div className="text-xs text-gray-500 dark:text-gray-400 space-y-1">
                                 {splitInfo.ranges.map((range, index) => (
-                                  <div key={index}>File {index + 1}: Pages {range}</div>
+                                  <div key={index}>
+                                    File {index + 1}: Pages {range}
+                                    {options.mode === 'size' && sizeSplitPlan?.parts[index] && ` - ${(sizeSplitPlan.parts[index].data.byteLength / (1024 * 1024)).toFixed(2)} MB`}
+                                  </div>
                                 ))}
                               </div>
                             </div>
@@ -516,7 +592,7 @@ const SplitTool: React.FC = () => {
               <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-6">
                 <button
                   onClick={handleSplit}
-                  disabled={!selectedFile || isProcessing}
+                  disabled={!selectedFile || invalidSplit || isProcessing || isSizeAnalyzing || (options.mode === 'size' && (!sizeSplitPlan || !!sizeAnalysisError))}
                   className="w-full bg-green-600 hover:bg-green-700 disabled:bg-gray-400 text-white font-medium py-3 px-4 rounded-md transition-colors flex items-center justify-center"
                 >
                   {isProcessing ? (

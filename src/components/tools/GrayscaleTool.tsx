@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react'
 import { Upload, Download, RefreshCw, Eye, EyeOff, Palette, RotateCw, Grid3x3, Sliders, Settings } from 'lucide-react'
 import { PDFDocument } from 'pdf-lib'
-import { useAppStore } from '../../state/store'
+import { useAppStore, type PDFFile } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 
@@ -11,10 +11,8 @@ interface GrayscaleOptions {
   contrast: number
   brightness: number
   gamma: number
-  preserveTransparency: boolean
   pages: 'all' | 'range' | 'odd' | 'even'
   pageRange: string
-  outputFormat: 'maintain' | 'optimize'
   quality: number
 }
 
@@ -22,18 +20,21 @@ interface PreviewData {
   original: string
   grayscale: string
   pageNumber: number
+  converted: boolean
 }
 
 const GrayscaleTool: React.FC = () => {
-  const [selectedFile, setSelectedFile] = useState<any>(null)
+  const [selectedFile, setSelectedFile] = useState<PDFFile | null>(null)
+  const [result, setResult] = useState<PDFFile | null>(null)
+  const [operationError, setOperationError] = useState('')
   const [isDragOver, setIsDragOver] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
   const [previewData, setPreviewData] = useState<PreviewData | null>(null)
+  const [previewFailed, setPreviewFailed] = useState(false)
   const [showComparison, setShowComparison] = useState(true)
   const [previewPage, setPreviewPage] = useState(1)
   const [activeTab, setActiveTab] = useState<'method' | 'adjustment' | 'pages' | 'output'>('method')
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
 
   const { addFile } = useAppStore()
   const { addJob, updateJob } = useJobsStore()
@@ -44,10 +45,8 @@ const GrayscaleTool: React.FC = () => {
     contrast: 0,
     brightness: 0,
     gamma: 1.0,
-    preserveTransparency: true,
     pages: 'all',
     pageRange: '',
-    outputFormat: 'maintain',
     quality: 95
   })
 
@@ -85,38 +84,29 @@ const GrayscaleTool: React.FC = () => {
   }
 
   useEffect(() => {
-    if (selectedFile && previewPage) {
-      generatePreview()
+    if (!selectedFile) return
+
+    let cancelled = false
+    setPreviewData(null)
+    setPreviewFailed(false)
+
+    const generatePreview = async () => {
+      try {
+        const pageIndex = previewPage - 1
+        const converted = getPagesToProcess().includes(pageIndex)
+        const image = await workerManager.renderPageAsImage(selectedFile.data, pageIndex, { scale: 0.5 })
+        const original = await imageDataToDataUrl(image)
+        const grayscale = converted ? await imageDataToDataUrl(applyGrayscaleFilter(image)) : original
+        if (!cancelled) setPreviewData({ original, grayscale, pageNumber: previewPage, converted })
+      } catch (error) {
+        console.error('Error generating preview:', error)
+        if (!cancelled) setPreviewFailed(true)
+      }
     }
+
+    void generatePreview()
+    return () => { cancelled = true }
   }, [selectedFile, options, previewPage])
-
-  const generatePreview = async () => {
-    if (!selectedFile || !canvasRef.current) return
-
-    try {
-      // Generate thumbnail for preview
-      const thumbnails = await workerManager.generateThumbnails(selectedFile.data, [previewPage - 1])
-      if (thumbnails.length === 0) return
-
-      const originalImageData = thumbnails[0]
-      
-      // Apply grayscale conversion
-      const grayscaleImageData = applyGrayscaleFilter(originalImageData)
-      
-      // Convert to data URLs for preview
-      const originalDataUrl = await imageDataToDataUrl(originalImageData)
-      const grayscaleDataUrl = await imageDataToDataUrl(grayscaleImageData)
-
-      setPreviewData({
-        original: originalDataUrl,
-        grayscale: grayscaleDataUrl,
-        pageNumber: previewPage
-      })
-    } catch (error) {
-      console.error('Error generating preview:', error)
-      setPreviewData(null)
-    }
-  }
 
   const applyGrayscaleFilter = (imageData: ImageData): ImageData => {
     const data = new Uint8ClampedArray(imageData.data)
@@ -125,7 +115,6 @@ const GrayscaleTool: React.FC = () => {
       const r = data[i]
       const g = data[i + 1]
       const b = data[i + 2]
-      const a = data[i + 3]
 
       let gray: number
 
@@ -176,12 +165,7 @@ const GrayscaleTool: React.FC = () => {
       data[i + 1] = gray // Green  
       data[i + 2] = gray // Blue
       
-      // Preserve or modify alpha
-      if (options.preserveTransparency) {
-        data[i + 3] = a
-      } else {
-        data[i + 3] = 255 // Make opaque
-      }
+
     }
 
     return new ImageData(data, imageData.width, imageData.height)
@@ -229,30 +213,18 @@ const GrayscaleTool: React.FC = () => {
     switch (options.pages) {
       case 'all':
         return Array.from({ length: selectedFile.pageCount }, (_, i) => i)
-      case 'range':
-        try {
-          const pages = new Set<number>()
-          const ranges = options.pageRange.split(',').map(s => s.trim()).filter(Boolean)
-
-          for (const range of ranges) {
-            if (range.includes('-')) {
-              const [start, end] = range.split('-').map(s => parseInt(s.trim(), 10) - 1)
-              for (let i = start; i <= Math.min(end, selectedFile.pageCount - 1); i++) {
-                if (i >= 0) pages.add(i)
-              }
-            } else {
-              const page = parseInt(range, 10) - 1
-              if (page >= 0 && page < selectedFile.pageCount) {
-                pages.add(page)
-              }
-            }
-          }
-
-          return Array.from(pages).sort((a, b) => a - b)
-        } catch (error) {
-          console.error('Error parsing page range:', error)
-          return Array.from({ length: selectedFile.pageCount }, (_, i) => i)
+      case 'range': {
+        const pages = new Set<number>()
+        for (const range of options.pageRange.split(',')) {
+          const match = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(range.trim())
+          if (!match) return []
+          const start = Number(match[1])
+          const end = Number(match[2] ?? match[1])
+          if (start < 1 || end < start || end > selectedFile.pageCount) return []
+          for (let page = start; page <= end; page++) pages.add(page - 1)
         }
+        return Array.from(pages)
+      }
       case 'odd':
         return Array.from({ length: selectedFile.pageCount }, (_, i) => i).filter(i => i % 2 === 0)
       case 'even':
@@ -263,16 +235,22 @@ const GrayscaleTool: React.FC = () => {
   }
 
   const buildGrayscalePdf = async (pdfData: Uint8Array, pagesToProcess: number[]): Promise<Uint8Array> => {
+    const sourcePdf = await PDFDocument.load(pdfData)
     const outputPdf = await PDFDocument.create()
     const processSet = new Set(pagesToProcess)
-    const renderScale = 2.0
-    const jpegQuality = (options.outputFormat === 'optimize' ? options.quality : 95) / 100
+    const preservedPages = await outputPdf.copyPages(sourcePdf, sourcePdf.getPageIndices().filter(index => !processSet.has(index)))
+    const renderScale = 2
+    const jpegQuality = options.quality / 100
+    let preservedIndex = 0
 
-    for (let pageIndex = 0; pageIndex < selectedFile.pageCount; pageIndex++) {
+    for (const pageIndex of sourcePdf.getPageIndices()) {
+      if (!processSet.has(pageIndex)) {
+        outputPdf.addPage(preservedPages[preservedIndex++])
+        continue
+      }
+
       const imageData = await workerManager.renderPageAsImage(pdfData, pageIndex, { scale: renderScale })
-      const processedImage = processSet.has(pageIndex)
-        ? applyGrayscaleFilter(imageData)
-        : imageData
+      const processedImage = applyGrayscaleFilter(imageData)
 
       const jpegBytes = await imageDataToJpegBytes(processedImage, jpegQuality)
       const embeddedImage = await outputPdf.embedJpg(jpegBytes)
@@ -290,8 +268,10 @@ const GrayscaleTool: React.FC = () => {
   }
 
   const handleFileSelect = async (file: File) => {
-    if (file.type !== 'application/pdf') {
-      alert('Please select a PDF file.')
+    setOperationError('')
+    setResult(null)
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+      setOperationError('Choose a PDF file to convert.')
       return
     }
 
@@ -318,7 +298,7 @@ const GrayscaleTool: React.FC = () => {
       console.log('PDF loaded:', fileData.name, `${pageCount} pages`)
     } catch (error) {
       console.error('Error loading PDF:', error)
-      alert('Error loading PDF file. Please try again.')
+      setOperationError('Could not open this PDF. Try a readable, unlocked file.')
     }
   }
 
@@ -349,8 +329,12 @@ const GrayscaleTool: React.FC = () => {
 
   const handleConvertToGrayscale = async () => {
     if (!selectedFile) return
+    const pagesToProcess = getPagesToProcess()
+    if (!pagesToProcess.length) return
 
     setIsProcessing(true)
+    setOperationError('')
+    setResult(null)
     const jobId = `grayscale-${Date.now()}`
     
     try {
@@ -365,10 +349,6 @@ const GrayscaleTool: React.FC = () => {
         cancellable: true
       })
 
-      updateJob(jobId, { progress: 20 })
-
-      const pagesToProcess = getPagesToProcess()
-
       updateJob(jobId, { progress: 40 })
 
       const grayscaleData = await buildGrayscalePdf(selectedFile.data, pagesToProcess)
@@ -376,23 +356,17 @@ const GrayscaleTool: React.FC = () => {
       updateJob(jobId, { progress: 80 })
       
       const outputFileName = selectedFile.name.replace(/\.pdf$/i, '_grayscale.pdf')
-      const grayscaleBuffer = grayscaleData.buffer.slice(
-        grayscaleData.byteOffset,
-        grayscaleData.byteOffset + grayscaleData.byteLength
-      ) as ArrayBuffer
-      
-      const grayscaleFile = {
-        id: `grayscale-${Date.now()}`,
+      const grayscaleFile: PDFFile = {
+        id: jobId,
         name: outputFileName,
         size: grayscaleData.byteLength,
-        type: 'application/pdf',
         lastModified: Date.now(),
-        file: new File([grayscaleBuffer], outputFileName, { type: 'application/pdf' }),
-        pageCount: selectedFile.pageCount,
+        pageCount: await workerManager.getPageCount(grayscaleData),
         data: grayscaleData
-      } as any
-      
+      }
+
       addFile(grayscaleFile)
+      setResult(grayscaleFile)
 
       updateJob(jobId, {
         status: 'completed',
@@ -408,6 +382,7 @@ const GrayscaleTool: React.FC = () => {
 
     } catch (error) {
       console.error('Error converting to grayscale:', error)
+      setOperationError(error instanceof Error ? error.message : 'Could not convert this PDF.')
       updateJob(jobId, {
         status: 'failed',
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -418,6 +393,15 @@ const GrayscaleTool: React.FC = () => {
     }
   }
 
+  const downloadResult = (file: PDFFile) => {
+    const url = URL.createObjectURL(new Blob([new Uint8Array(file.data)], { type: 'application/pdf' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = file.name
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
   const resetOptions = () => {
     setOptions({
       method: 'luminance',
@@ -425,10 +409,8 @@ const GrayscaleTool: React.FC = () => {
       contrast: 0,
       brightness: 0,
       gamma: 1.0,
-      preserveTransparency: true,
       pages: 'all',
       pageRange: '',
-      outputFormat: 'maintain',
       quality: 95
     })
   }
@@ -462,7 +444,7 @@ const GrayscaleTool: React.FC = () => {
               </button>
               <button
                 onClick={handleConvertToGrayscale}
-                disabled={isProcessing}
+                disabled={isProcessing || !getPagesToProcess().length}
                 className="flex items-center px-4 py-2 bg-gray-600 text-white rounded-lg hover:bg-gray-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 {isProcessing ? (
@@ -475,6 +457,17 @@ const GrayscaleTool: React.FC = () => {
             </div>
           )}
         </div>
+      </div>
+
+      <div className="space-y-2 px-6 py-3 text-sm text-gray-700 dark:text-gray-300">
+        <p>Selected pages become images. Their text, links, and form fields will no longer be interactive. Other pages retain their original content. Review forms and internal links in the new PDF.</p>
+        {operationError && <p role="alert" className="text-red-700 dark:text-red-300">{operationError}</p>}
+        {result && (
+          <div className="flex flex-wrap items-center gap-3">
+            <p role="status">{result.name} is ready.</p>
+            <button type="button" className="btn btn-secondary" onClick={() => downloadResult(result)}>Download PDF</button>
+          </div>
+        )}
       </div>
 
       <div className="flex-1 flex overflow-hidden">
@@ -559,7 +552,7 @@ const GrayscaleTool: React.FC = () => {
 
                   {/* Preview Content */}
                   <div className="flex-1 p-4 overflow-auto">
-                    {previewData ? (
+                    {previewData?.pageNumber === previewPage ? (
                       <div className="h-full">
                         {showComparison ? (
                           <div className="grid grid-cols-2 gap-4 h-full">
@@ -574,11 +567,11 @@ const GrayscaleTool: React.FC = () => {
                               </div>
                             </div>
                             <div className="flex flex-col">
-                              <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Grayscale</h4>
+                              <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">{previewData.converted ? 'Grayscale' : 'Unchanged'}</h4>
                               <div className="flex-1 bg-gray-100 dark:bg-gray-700 rounded border flex items-center justify-center">
                                 <img 
                                   src={previewData.grayscale} 
-                                  alt="Grayscale"
+                                  alt={previewData.converted ? 'Grayscale page' : 'Page excluded from conversion'}
                                   className="max-w-full max-h-full object-contain"
                                 />
                               </div>
@@ -586,11 +579,11 @@ const GrayscaleTool: React.FC = () => {
                           </div>
                         ) : (
                           <div className="h-full">
-                            <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Grayscale Preview</h4>
+                            <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">{previewData.converted ? 'Grayscale Preview' : 'Unchanged'}</h4>
                             <div className="h-full bg-gray-100 dark:bg-gray-700 rounded border flex items-center justify-center">
                               <img 
                                 src={previewData.grayscale} 
-                                alt="Grayscale"
+                                alt={previewData.converted ? 'Grayscale page' : 'Page excluded from conversion'}
                                 className="max-w-full max-h-full object-contain"
                               />
                             </div>
@@ -599,7 +592,7 @@ const GrayscaleTool: React.FC = () => {
                       </div>
                     ) : (
                       <div className="h-full flex items-center justify-center text-gray-500 dark:text-gray-400">
-                        Generating preview...
+                        {previewFailed ? 'Could not build a preview for this page.' : 'Generating preview...'}
                       </div>
                     )}
                   </div>
@@ -622,6 +615,7 @@ const GrayscaleTool: React.FC = () => {
                     return (
                       <button
                         key={tab.id}
+                        aria-pressed={activeTab === tab.id}
                         onClick={() => setActiveTab(tab.id as any)}
                         className={`flex-1 py-3 px-3 text-xs font-medium border-b-2 ${
                           activeTab === tab.id
@@ -733,19 +727,7 @@ const GrayscaleTool: React.FC = () => {
                       />
                     </div>
 
-                    <div>
-                      <label className="flex items-center">
-                        <input
-                          type="checkbox"
-                          checked={options.preserveTransparency}
-                          onChange={(e) => setOptions({ ...options, preserveTransparency: e.target.checked })}
-                          className="mr-2"
-                        />
-                        <span className="text-sm text-gray-700 dark:text-gray-300">
-                          Preserve transparency
-                        </span>
-                      </label>
-                    </div>
+
                   </div>
                 )}
 
@@ -812,17 +794,23 @@ const GrayscaleTool: React.FC = () => {
                           </span>
                         </label>
 
+                        {!getPagesToProcess().length && (
+                          <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+                            {options.pages === 'range' ? 'Enter a range within the document.' : 'There are no pages in this selection.'}
+                          </p>
+                        )}
                         {options.pages === 'range' && (
                           <div className="ml-6">
                             <input
                               type="text"
+                              aria-label="Pages to convert"
                               value={options.pageRange}
                               onChange={(e) => setOptions({ ...options, pageRange: e.target.value })}
                               placeholder="e.g., 1-3,5,7-9"
                               className="w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700"
                             />
                             <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                              Use commas and hyphens (e.g., 1-3,5,7-9)
+                              Enter page numbers and ranges separated by commas, such as 1-3,5.
                             </p>
                           </div>
                         )}
@@ -832,38 +820,19 @@ const GrayscaleTool: React.FC = () => {
                 )}
 
                 {activeTab === 'output' && (
-                  <div className="space-y-4">
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        Output Format
-                      </label>
-                      <select
-                        value={options.outputFormat}
-                        onChange={(e) => setOptions({ ...options, outputFormat: e.target.value as any })}
-                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
-                      >
-                        <option value="maintain">Maintain original format</option>
-                        <option value="optimize">Optimize for size</option>
-                      </select>
-                    </div>
-
-                    {options.outputFormat === 'optimize' && (
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                          Quality: {options.quality}%
-                        </label>
-                        <input
-                          type="range"
-                          min="50"
-                          max="100"
-                          value={options.quality}
-                          onChange={(e) => setOptions({ ...options, quality: parseInt(e.target.value) })}
-                          className="w-full"
-                        />
-                      </div>
-                    )}
-                  </div>
+                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    Image quality: {options.quality}%
+                    <input
+                      type="range"
+                      min="50"
+                      max="100"
+                      value={options.quality}
+                      onChange={(e) => setOptions({ ...options, quality: Number(e.target.value) })}
+                      className="mt-2 w-full"
+                    />
+                  </label>
                 )}
+
               </div>
 
               {/* File Info */}
@@ -879,8 +848,6 @@ const GrayscaleTool: React.FC = () => {
           </>
         )}
       </div>
-
-      <canvas ref={canvasRef} className="hidden" />
     </div>
   )
 }

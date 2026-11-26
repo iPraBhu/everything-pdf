@@ -6,17 +6,8 @@ import { workerManager } from '../../lib/workerManager'
 
 interface OCROptions {
   language: string[]
-  engineMode: 'fast' | 'accurate' | 'best'
   pageSegmentationMode: 'auto' | 'single_column' | 'single_block' | 'single_line' | 'single_word' | 'single_char'
   dpi: number
-  preprocessing: {
-    enhance: boolean
-    denoise: boolean
-    sharpen: boolean
-    autoRotate: boolean
-    autoContrast: boolean
-    binarize: boolean
-  }
   outputFormat: 'searchable' | 'text_only' | 'both'
   preserveFormatting: boolean
   confidenceThreshold: number
@@ -36,6 +27,7 @@ interface OCRResult {
     confidence: number
     bbox: { x: number; y: number; width: number; height: number }
   }>
+  error?: string
 }
 
 interface OCRProgress {
@@ -63,17 +55,8 @@ const OCRTool: React.FC = () => {
 
   const [options, setOptions] = useState<OCROptions>({
     language: ['eng'],
-    engineMode: 'best',
     pageSegmentationMode: 'auto',
     dpi: 300,
-    preprocessing: {
-      enhance: true,
-      denoise: true,
-      sharpen: false,
-      autoRotate: true,
-      autoContrast: true,
-      binarize: false
-    },
     outputFormat: 'searchable',
     preserveFormatting: true,
     confidenceThreshold: 75
@@ -104,12 +87,6 @@ const OCRTool: React.FC = () => {
     { code: 'kor', name: 'Korean', popular: false }
   ]
 
-  const engineModes = {
-    fast: { name: 'Fast', description: 'Quick processing with basic accuracy' },
-    accurate: { name: 'Accurate', description: 'Balanced speed and accuracy' },
-    best: { name: 'Best Quality', description: 'Maximum accuracy (slower)' }
-  }
-
   const segmentationModes = {
     auto: { name: 'Auto', description: 'Automatically detect page layout' },
     single_column: { name: 'Single Column', description: 'Treat as single text column' },
@@ -117,6 +94,14 @@ const OCRTool: React.FC = () => {
     single_line: { name: 'Single Line', description: 'Treat as single text line' },
     single_word: { name: 'Single Word', description: 'Treat as single word' },
     single_char: { name: 'Single Character', description: 'Treat as single character' }
+  }
+  const segmentationModeValues: Record<keyof typeof segmentationModes, string> = {
+    auto: '3',
+    single_column: '4',
+    single_block: '6',
+    single_line: '7',
+    single_word: '8',
+    single_char: '10'
   }
 
   useEffect(() => {
@@ -275,20 +260,24 @@ const OCRTool: React.FC = () => {
       })
 
       const results: OCRResult[] = []
+      const totalPages = await workerManager.getPageCount(selectedFile.data)
+      const { loadPDFDocument, extractPageText } = await import('../../lib/pdf')
+      const sourceDocument = await loadPDFDocument(selectedFile.data)
+      const searchablePages: any[] = new Array(totalPages).fill(null)
 
       // Process each page
-      for (let pageIndex = 0; pageIndex < selectedFile.pageCount; pageIndex++) {
+      for (let pageIndex = 0; pageIndex < totalPages; pageIndex++) {
         const pageNumber = pageIndex + 1
         
         // Update progress
         setOcrProgress({
           currentPage: pageNumber,
-          totalPages: selectedFile.pageCount,
+          totalPages,
           stage: 'preprocessing',
           stageProgress: 0
         })
 
-        updateJob(jobId, { progress: (pageNumber / selectedFile.pageCount) * 80 })
+        updateJob(jobId, { progress: (pageNumber / totalPages) * 80 })
 
         try {
           // Render PDF page as image for OCR
@@ -304,8 +293,11 @@ const OCRTool: React.FC = () => {
           
           // Perform actual OCR using the OCR worker
           const ocrResult = await workerManager.performOCR(imageData, {
-            language: options.language.join('+') // Tesseract format for multiple languages
+            language: options.language.join('+'),
+            pageSegMode: segmentationModeValues[options.pageSegmentationMode] as any
           })
+          const existingText = await extractPageText(await sourceDocument.getPage(pageNumber))
+          if (!existingText.trim()) searchablePages[pageIndex] = ocrResult
           
           setOcrProgress(prev => prev ? { ...prev, stage: 'recognition', stageProgress: 80 } : null)
           
@@ -320,20 +312,20 @@ const OCRTool: React.FC = () => {
               text: word.text,
               confidence: word.confidence,
               bbox: {
-                x: word.bbox.x0,
-                y: word.bbox.y0,
-                width: word.bbox.x1 - word.bbox.x0,
-                height: word.bbox.y1 - word.bbox.y0
+                x: (word.bbox.x0 / imageData.width) * 1000,
+                y: (word.bbox.y0 / imageData.height) * 1000,
+                width: ((word.bbox.x1 - word.bbox.x0) / imageData.width) * 1000,
+                height: ((word.bbox.y1 - word.bbox.y0) / imageData.height) * 1000
               }
             })),
             paragraphs: ocrResult.paragraphs.map(para => ({
               text: para.text,
               confidence: para.confidence,
               bbox: {
-                x: para.bbox.x0,
-                y: para.bbox.y0,
-                width: para.bbox.x1 - para.bbox.x0,
-                height: para.bbox.y1 - para.bbox.y0
+                x: (para.bbox.x0 / imageData.width) * 1000,
+                y: (para.bbox.y0 / imageData.height) * 1000,
+                width: ((para.bbox.x1 - para.bbox.x0) / imageData.width) * 1000,
+                height: ((para.bbox.y1 - para.bbox.y0) / imageData.height) * 1000
               }
             }))
           }
@@ -346,10 +338,11 @@ const OCRTool: React.FC = () => {
           // Fallback to error result
           const errorResult: OCRResult = {
             pageNumber,
-            text: `OCR processing failed for page ${pageNumber}. Error: ${ocrError instanceof Error ? ocrError.message : 'Unknown error'}`,
+            text: '',
             confidence: 0,
             words: [],
-            paragraphs: []
+            paragraphs: [],
+            error: ocrError instanceof Error ? ocrError.message : 'Unknown error'
           }
           
           results.push(errorResult)
@@ -359,15 +352,19 @@ const OCRTool: React.FC = () => {
         
       }
 
+      await sourceDocument.destroy()
       setOcrResults(results)
       setOcrProgress(null)
+      const failedPage = results.find(result => result.error)
+      if (failedPage) {
+        throw new Error(`OCR failed on page ${failedPage.pageNumber}: ${failedPage.error}`)
+      }
 
       // Create searchable PDF if requested
       if (options.outputFormat === 'searchable' || options.outputFormat === 'both') {
         updateJob(jobId, { progress: 90 })
-        const searchablePdfData = await workerManager.createSearchablePDF(selectedFile.data, {
-          language: options.language.join('+')
-        })
+        const searchablePdfData = await workerManager.addInvisibleText(selectedFile.data, searchablePages, options.dpi / 72)
+        const outputPageCount = await workerManager.getPageCount(searchablePdfData)
         
         const outputFileName = selectedFile.name.replace(/\.pdf$/i, '_searchable.pdf')
         const searchablePdfBuffer = searchablePdfData.buffer.slice(
@@ -382,7 +379,7 @@ const OCRTool: React.FC = () => {
           type: 'application/pdf',
           lastModified: Date.now(),
           file: new File([searchablePdfBuffer], outputFileName, { type: 'application/pdf' }),
-          pageCount: selectedFile.pageCount,
+          pageCount: outputPageCount,
           data: searchablePdfData
         } as any
         
@@ -391,7 +388,10 @@ const OCRTool: React.FC = () => {
 
       // Create text file if requested
       if (options.outputFormat === 'text_only' || options.outputFormat === 'both') {
-        const allText = results.map(r => `Page ${r.pageNumber}:\n${r.text}\n\n`).join('')
+        const allText = results.map(result => {
+          const text = options.preserveFormatting ? result.text : result.text.replace(/\s+/g, ' ').trim()
+          return `Page ${result.pageNumber}:\n${text}\n\n`
+        }).join('')
         const textBlob = new Blob([allText], { type: 'text/plain' })
         const textData = new Uint8Array(await textBlob.arrayBuffer())
         
@@ -655,22 +655,8 @@ const OCRTool: React.FC = () => {
 
                     {/* OCR Engine Settings */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                          Engine Mode
-                        </label>
-                        <select
-                          value={options.engineMode}
-                          onChange={(e) => setOptions({ ...options, engineMode: e.target.value as any })}
-                          className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700"
-                        >
-                          {Object.entries(engineModes).map(([mode, info]) => (
-                            <option key={mode} value={mode}>{info.name}</option>
-                          ))}
-                        </select>
-                        <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                          {engineModes[options.engineMode].description}
-                        </p>
+                      <div className="flex items-center rounded-lg border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
+                        OCR uses the browser's Tesseract LSTM engine. Engine switching and automatic image cleanup are unavailable.
                       </div>
 
                       <div>
@@ -722,31 +708,6 @@ const OCRTool: React.FC = () => {
                           onChange={(e) => setOptions({ ...options, confidenceThreshold: parseInt(e.target.value) })}
                           className="w-full"
                         />
-                      </div>
-                    </div>
-
-                    {/* Preprocessing Options */}
-                    <div>
-                      <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-                        Image Preprocessing
-                      </h4>
-                      <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-                        {Object.entries(options.preprocessing).map(([key, value]) => (
-                          <label key={key} className="flex items-center">
-                            <input
-                              type="checkbox"
-                              checked={value}
-                              onChange={(e) => setOptions({
-                                ...options,
-                                preprocessing: { ...options.preprocessing, [key]: e.target.checked }
-                              })}
-                              className="mr-2"
-                            />
-                            <span className="text-sm text-gray-700 dark:text-gray-300 capitalize">
-                              {key.replace(/([A-Z])/g, ' $1').toLowerCase()}
-                            </span>
-                          </label>
-                        ))}
                       </div>
                     </div>
 
@@ -867,7 +828,11 @@ const OCRTool: React.FC = () => {
                           const pageResult = ocrResults.find(r => r.pageNumber === selectedPage)
                           if (!pageResult) return <p className="text-sm text-gray-500">No OCR results for this page</p>
                           
-                          return (
+                          return pageResult.error ? (
+                            <div role="alert" className="text-sm text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-900/20 rounded p-3">
+                              OCR failed: {pageResult.error}
+                            </div>
+                          ) : (
                             <div>
                               <div className="text-xs text-gray-500 dark:text-gray-400 mb-2">
                                 Confidence: <span className={getConfidenceColor(pageResult.confidence)}>
@@ -905,8 +870,8 @@ const OCRTool: React.FC = () => {
                             </div>
                             <div>
                               <div className="text-gray-500 dark:text-gray-400">Average Confidence</div>
-                              <div className={`font-medium ${getConfidenceColor(ocrResults.reduce((sum, r) => sum + r.confidence, 0) / ocrResults.length)}`}>
-                                {(ocrResults.reduce((sum, r) => sum + r.confidence, 0) / ocrResults.length).toFixed(1)}%
+                              <div className={`font-medium ${getConfidenceColor(ocrResults.filter(r => !r.error).reduce((sum, r) => sum + r.confidence, 0) / Math.max(ocrResults.filter(r => !r.error).length, 1))}`}>
+                                {(ocrResults.filter(r => !r.error).reduce((sum, r) => sum + r.confidence, 0) / Math.max(ocrResults.filter(r => !r.error).length, 1)).toFixed(1)}% of successful pages
                               </div>
                             </div>
                             <div>
@@ -929,8 +894,8 @@ const OCRTool: React.FC = () => {
                                   <h4 className="font-medium text-gray-900 dark:text-gray-100">
                                     Page {result.pageNumber}
                                   </h4>
-                                  <span className={`px-2 py-1 text-xs rounded-full ${getConfidenceBg(result.confidence)} ${getConfidenceColor(result.confidence)}`}>
-                                    {result.confidence.toFixed(1)}% confidence
+                                  <span className={`px-2 py-1 text-xs rounded-full ${result.error ? 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300' : `${getConfidenceBg(result.confidence)} ${getConfidenceColor(result.confidence)}`}`}>
+                                    {result.error ? 'Failed' : `${result.confidence.toFixed(1)}% confidence`}
                                   </span>
                                 </div>
                                 
@@ -957,10 +922,10 @@ const OCRTool: React.FC = () => {
                               
                               <div className="p-4">
                                 <div className="text-sm text-gray-500 dark:text-gray-400 mb-2">
-                                  {result.words.length} words • {result.paragraphs.length} paragraphs
+                                  {result.error ? `OCR failed: ${result.error}` : `${result.words.length} words • ${result.paragraphs.length} paragraphs`}
                                 </div>
                                 <div className="text-sm text-gray-900 dark:text-gray-100 bg-gray-50 dark:bg-gray-900 rounded p-3 max-h-32 overflow-auto whitespace-pre-wrap">
-                                  {result.text}
+                                  {result.error ? 'No text was extracted from this page.' : result.text}
                                 </div>
                               </div>
                             </div>

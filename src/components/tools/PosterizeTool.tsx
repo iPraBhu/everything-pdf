@@ -3,6 +3,7 @@ import { Upload, Layers, Download, Settings, Eye, AlertCircle, RefreshCw } from 
 import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
+import { getPosterLayout } from '../../lib/posterLayout'
 
 interface PosterizeOptions {
   scaleMode: 'fit' | 'custom'
@@ -18,7 +19,6 @@ interface PosterizeOptions {
   cutLineColor: string
   addLabels: boolean
   labelPosition: 'corner' | 'outside'
-  outputFormat: 'separate' | 'combined'
 }
 
 const tileSizes = {
@@ -46,58 +46,41 @@ const PosterizeTool: React.FC = () => {
     cutLineColor: '#cccccc',
     addLabels: true,
     labelPosition: 'corner',
-    outputFormat: 'separate'
   })
   const [preview, setPreview] = useState<string | null>(null)
   const [totalPages, setTotalPages] = useState<number>(0)
-  const [estimatedTiles, setEstimatedTiles] = useState<number>(0)
+  const [sourceSize, setSourceSize] = useState<{ width: number; height: number } | null>(null)
+  const [error, setError] = useState('')
   
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { addFile } = useAppStore()
   const { addJob, updateJob } = useJobsStore()
 
   const handleFileSelect = async (file: File) => {
-    if (file.type === 'application/pdf') {
-      setSelectedFile(file)
-      await generatePreview(file)
-      await getTotalPages(file)
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+      setError('Choose a PDF file.')
+      return
     }
-  }
-
-  const generatePreview = async (file: File) => {
+    setSelectedFile(file)
+    setError('')
+    setPreview(null)
+    setSourceSize(null)
+    setTotalPages(0)
     try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
       const { loadPDFDocument, getPageThumbnail } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      const page = await doc.getPage(1)
-      const thumbnail = await getPageThumbnail(page, 150)
-      setPreview(thumbnail)
+      const doc = await loadPDFDocument(new Uint8Array(await file.arrayBuffer()))
+      try {
+        const page = await doc.getPage(1)
+        setPreview(await getPageThumbnail(page, 150))
+        setSourceSize(page.getViewport({ scale: 1 }))
+        setTotalPages(doc.numPages)
+      } finally {
+        await doc.destroy()
+      }
     } catch (error) {
-      console.error('Error generating preview:', error)
+      console.error('Error opening PDF:', error)
+      setError('Could not open this PDF. Choose a readable, unlocked PDF.')
     }
-  }
-
-  const getTotalPages = async (file: File) => {
-    try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
-      const { loadPDFDocument, getPDFInfo } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-      const info = await getPDFInfo(doc)
-      setTotalPages(info.pageCount)
-      // Calculate estimated tiles based on scale and tile size
-      calculateEstimatedTiles(info.pageCount)
-    } catch (error) {
-      console.error('Error getting PDF info:', error)
-    }
-  }
-
-  const calculateEstimatedTiles = (pageCount: number) => {
-    // This is a simplified calculation - actual implementation would analyze page dimensions
-    const scale = options.scaleMode === 'custom' ? options.customScale / 100 : 2
-    const tilesPerPage = Math.ceil(scale * scale)
-    setEstimatedTiles(pageCount * tilesPerPage)
   }
 
   const handleDrop = (e: React.DragEvent) => {
@@ -136,16 +119,31 @@ const PosterizeTool: React.FC = () => {
     return tileSizes[options.tileSize]
   }
 
-  const handlePosterize = async () => {
-    if (!selectedFile) return
+  let layout: ReturnType<typeof getPosterLayout> | null = null
+  let layoutError = ''
+  if (sourceSize) {
+    try {
+      layout = getPosterLayout(sourceSize, {
+        ...options,
+        tileSize: getTileSize(),
+        customScale: options.customScale / 100
+      })
+    } catch (error) {
+      layoutError = error instanceof Error ? error.message : 'Invalid layout settings.'
+    }
+  }
 
+  const handlePosterize = async () => {
+    if (!selectedFile || !layout) return
+
+    setError('')
     setIsProcessing(true)
+    const jobId = `posterize-${Date.now()}`
     
     try {
       const arrayBuffer = await selectedFile.arrayBuffer()
       const uint8Array = new Uint8Array(arrayBuffer)
       
-      const jobId = `posterize-${Date.now()}`
       addJob({
         id: jobId,
         type: 'posterize',
@@ -173,10 +171,10 @@ const PosterizeTool: React.FC = () => {
         cutLineColor: options.cutLineColor,
         addLabels: options.addLabels,
         labelPosition: options.labelPosition,
-        outputFormat: options.outputFormat
       }
 
       const result = await workerManager.posterize(uint8Array, posterizeOptions)
+      const outputPageCount = await workerManager.getPageCount(result)
       
       // Create new file with posterized content
       const blob = new Blob([new Uint8Array(result)], { type: 'application/pdf' })
@@ -186,7 +184,7 @@ const PosterizeTool: React.FC = () => {
         id: `posterize-${Date.now()}`,
         name: fileName,
         size: blob.size,
-        pageCount: estimatedTiles,
+        pageCount: outputPageCount,
         data: new Uint8Array(await blob.arrayBuffer()),
         lastModified: Date.now()
       })
@@ -197,7 +195,7 @@ const PosterizeTool: React.FC = () => {
       a.href = url
       a.download = fileName
       a.click()
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       
       // Update job status
       updateJob(jobId, {
@@ -208,7 +206,8 @@ const PosterizeTool: React.FC = () => {
 
     } catch (error) {
       console.error('Error posterizing PDF:', error)
-      updateJob(`posterize-error-${Date.now()}`, {
+      setError(error instanceof Error ? error.message : 'Unable to create poster tiles.')
+      updateJob(jobId, {
         status: 'failed',
         progress: { current: 0, total: 100, message: 'Posterize failed' },
         endTime: Date.now(),
@@ -321,7 +320,7 @@ const PosterizeTool: React.FC = () => {
                           onChange={(e) => setOptions({ ...options, scaleMode: e.target.value as any })}
                           className="mr-2"
                         />
-                        <span className="text-sm">Auto-fit to tiles</span>
+                        <span className="text-sm">Fit within 2 x 2 tiles</span>
                       </label>
                       <label className="flex items-center">
                         <input
@@ -350,7 +349,6 @@ const PosterizeTool: React.FC = () => {
                         value={options.customScale}
                         onChange={(e) => {
                           setOptions({ ...options, customScale: parseInt(e.target.value) || 100 })
-                          calculateEstimatedTiles(totalPages)
                         }}
                         className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
                       />
@@ -420,6 +418,19 @@ const PosterizeTool: React.FC = () => {
                       </div>
                     </div>
                   )}
+
+                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    Paper orientation
+                    <select
+                      value={options.orientation}
+                      onChange={(e) => setOptions({ ...options, orientation: e.target.value as PosterizeOptions['orientation'] })}
+                      className="input mt-2"
+                    >
+                      <option value="auto">Match source page</option>
+                      <option value="portrait">Portrait</option>
+                      <option value="landscape">Landscape</option>
+                    </select>
+                  </label>
 
                   {/* Overlap & Margin */}
                   <div className="grid grid-cols-2 gap-4">
@@ -507,33 +518,15 @@ const PosterizeTool: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Tile Grid Preview */}
-                  <div className="bg-gray-50 dark:bg-gray-700 rounded-lg p-4">
-                    <p className="text-sm text-gray-600 dark:text-gray-400 mb-2">Tile arrangement:</p>
-                    <div className="grid grid-cols-3 gap-1 max-w-24 mx-auto">
-                      {Array.from({ length: 9 }, (_, index) => (
-                        <div
-                          key={index}
-                          className="bg-white dark:bg-gray-600 border border-gray-300 dark:border-gray-500 rounded flex items-center justify-center text-xs font-medium text-gray-500 dark:text-gray-400 aspect-[3/4]"
-                        >
-                          {String.fromCharCode(65 + Math.floor(index / 3))}{(index % 3) + 1}
-                        </div>
-                      ))}
-                    </div>
-                    <p className="text-center text-xs text-gray-500 dark:text-gray-400 mt-2">
-                      Example 3×3 grid
-                    </p>
-                  </div>
-
                   {/* Summary */}
                   {totalPages > 0 && (
                     <div className="bg-gray-50 dark:bg-gray-700 rounded-lg p-4">
                       <h4 className="font-medium text-gray-900 dark:text-white mb-2">Output Summary</h4>
                       <ul className="text-sm text-gray-600 dark:text-gray-400 space-y-1">
                         <li>• Input pages: {totalPages}</li>
-                        <li>• Estimated output tiles: ~{estimatedTiles}</li>
+                        {layout && <li>First page: {layout.cols} columns x {layout.rows} rows</li>}
                         <li>• Tile size: {getTileSize().name}</li>
-                        <li>• Output format: {options.outputFormat === 'separate' ? 'Separate PDFs' : 'Combined PDF'}</li>
+                        <li>• Output format: One combined PDF</li>
                       </ul>
                     </div>
                   )}
@@ -544,7 +537,7 @@ const PosterizeTool: React.FC = () => {
               <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-6">
                 <button
                   onClick={handlePosterize}
-                  disabled={!selectedFile || isProcessing}
+                  disabled={!layout || isProcessing}
                   className="w-full bg-orange-600 hover:bg-orange-700 disabled:bg-gray-400 text-white font-medium py-3 px-4 rounded-md transition-colors flex items-center justify-center"
                 >
                   {isProcessing ? (
@@ -560,6 +553,7 @@ const PosterizeTool: React.FC = () => {
                   )}
                 </button>
 
+                {(error || layoutError) && <p role="alert" className="mt-3 text-sm text-red-700 dark:text-red-300">{error || layoutError}</p>}
                 {!selectedFile && (
                   <div className="mt-4 p-4 bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-700 rounded-md">
                     <div className="flex">

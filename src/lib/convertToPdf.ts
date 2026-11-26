@@ -1,5 +1,5 @@
 import mammoth from 'mammoth'
-import { PDFDocument, StandardFonts } from 'pdf-lib'
+import { clip, endPath, PDFDocument, popGraphicsState, pushGraphicsState, rectangle, StandardFonts, type PDFFont } from 'pdf-lib'
 
 export interface ConvertToPdfOptions {
   pageSize: 'letter' | 'a4' | 'legal' | 'custom'
@@ -13,9 +13,9 @@ export interface ConvertToPdfOptions {
     right: number
   }
   imageSettings: {
-    quality: number
+    quality?: number
     dpi: number
-    compression: 'auto' | 'maximum' | 'high' | 'medium' | 'low'
+    compression?: 'auto' | 'maximum' | 'high' | 'medium' | 'low'
     resizeMode: 'fit' | 'fill' | 'stretch' | 'original'
   }
   textSettings: {
@@ -44,7 +44,7 @@ export interface ConvertToPdfInputFile {
 
 const pageSizes = {
   letter: { width: 8.5, height: 11 },
-  a4: { width: 8.27, height: 11.69 },
+  a4: { width: 210 / 25.4, height: 297 / 25.4 },
   legal: { width: 8.5, height: 14 },
   custom: { width: 8.5, height: 11 }
 }
@@ -77,7 +77,7 @@ function getBasePageSizePoints(options: ConvertToPdfOptions) {
   let width = pageSize.width * 72
   let height = pageSize.height * 72
 
-  if (options.orientation === 'landscape') {
+  if ((options.orientation === 'landscape') !== (width > height)) {
     ;[width, height] = [height, width]
   }
 
@@ -148,24 +148,38 @@ async function imageFileToPngBytes(file: File): Promise<{ bytes: Uint8Array; wid
   }
 }
 
-async function extractPlainText(inputFile: ConvertToPdfInputFile): Promise<string> {
+async function extractPlainText(inputFile: ConvertToPdfInputFile, encoding: ConvertToPdfOptions['textSettings']['encoding']): Promise<string> {
   if (inputFile.type === 'document') {
     const result = await mammoth.extractRawText({ arrayBuffer: await inputFile.file.arrayBuffer() })
     return result.value
   }
 
-  const rawText = await inputFile.file.text()
+  const bytes = await inputFile.file.arrayBuffer()
+  let rawText: string
+  if (encoding === 'latin-1') {
+    rawText = new TextDecoder('windows-1252').decode(bytes)
+  } else {
+    try {
+      rawText = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    } catch {
+      if (encoding === 'utf-8') throw new Error(`${inputFile.file.name} is not valid UTF-8. Choose Auto or Windows-1252 in Text settings.`)
+      rawText = new TextDecoder('windows-1252').decode(bytes)
+    }
+  }
 
-  if (inputFile.file.type === 'text/html') {
-    const parsed = new DOMParser().parseFromString(rawText, 'text/html')
-    return parsed.body.textContent || ''
+  if (inputFile.file.type === 'text/html' || /\.html?$/i.test(inputFile.file.name)) {
+    const template = document.createElement('template')
+    template.innerHTML = rawText
+    template.content.querySelectorAll('script, style, template, noscript, head, title').forEach(node => node.remove())
+    template.content.querySelectorAll('br, p, div, li, h1, h2, h3, h4, h5, h6, tr').forEach(node => node.after('\n'))
+    return template.content.textContent || ''
   }
 
   return rawText
 }
 
-function splitTextIntoLines(text: string, maxWidth: number, font: any, fontSize: number) {
-  const normalizedText = text.replace(/\r\n/g, '\n')
+function splitTextIntoLines(text: string, maxWidth: number, font: PDFFont, fontSize: number) {
+  const normalizedText = text.replace(/\r\n?/g, '\n')
   const paragraphs = normalizedText.split('\n')
   const lines: string[] = []
 
@@ -183,11 +197,21 @@ function splitTextIntoLines(text: string, maxWidth: number, font: any, fontSize:
       const candidate = currentLine ? `${currentLine} ${word}` : word
       const candidateWidth = font.widthOfTextAtSize(candidate, fontSize)
 
-      if (candidateWidth <= maxWidth || !currentLine) {
+      if (candidateWidth <= maxWidth) {
         currentLine = candidate
       } else {
-        lines.push(currentLine)
-        currentLine = word
+        if (currentLine) lines.push(currentLine)
+        currentLine = ''
+        for (const character of word) {
+          if (font.widthOfTextAtSize(character, fontSize) > maxWidth) {
+            throw new Error('The margins leave too little room for text at this font size.')
+          }
+          if (font.widthOfTextAtSize(currentLine + character, fontSize) > maxWidth) {
+            lines.push(currentLine)
+            currentLine = ''
+          }
+          currentLine += character
+        }
       }
     }
 
@@ -206,14 +230,18 @@ async function addTextDocument(
 ) {
   const { width, height } = getBasePageSizePoints(options)
   const font = await getFontForText(pdfDoc, options)
-  const text = await extractPlainText(inputFile)
+  const text = await extractPlainText(inputFile, options.textSettings.encoding)
+  if (!text.trim()) throw new Error(`No text found in ${inputFile.file.name}.`)
+  const usableWidth = width - options.margins.left - options.margins.right
+  const usableHeight = height - options.margins.top - options.margins.bottom
+  const lineHeight = options.textSettings.fontSize * options.textSettings.lineHeight
+  if (usableWidth <= 0 || usableHeight < lineHeight) throw new Error('The margins leave too little room for text on the page.')
   const lines = splitTextIntoLines(
     text,
-    width - options.margins.left - options.margins.right,
+    usableWidth,
     font,
     options.textSettings.fontSize
   )
-  const lineHeight = options.textSettings.fontSize * options.textSettings.lineHeight
   let page = pdfDoc.addPage([width, height])
   let cursorY = height - options.margins.top
 
@@ -250,6 +278,7 @@ async function addImageDocument(
   const embeddedImage = await pdfDoc.embedPng(image.bytes)
   const usableWidth = width - options.margins.left - options.margins.right
   const usableHeight = height - options.margins.top - options.margins.bottom
+  if (usableWidth <= 0 || usableHeight <= 0) throw new Error('The margins leave no room for the image on the page.')
   const imageWidthInPoints = image.width * 72 / options.imageSettings.dpi
   const imageHeightInPoints = image.height * 72 / options.imageSettings.dpi
 
@@ -267,10 +296,12 @@ async function addImageDocument(
       drawWidth = usableWidth
       drawHeight = usableHeight
       break
-    case 'original':
-      drawWidth = Math.min(imageWidthInPoints, usableWidth)
-      drawHeight = Math.min(imageHeightInPoints, usableHeight)
+    case 'original': {
+      const scale = Math.min(1, usableWidth / imageWidthInPoints, usableHeight / imageHeightInPoints)
+      drawWidth = imageWidthInPoints * scale
+      drawHeight = imageHeightInPoints * scale
       break
+    }
     case 'fit':
     default: {
       const scale = Math.min(usableWidth / imageWidthInPoints, usableHeight / imageHeightInPoints)
@@ -280,12 +311,17 @@ async function addImageDocument(
     }
   }
 
+  const fill = options.imageSettings.resizeMode === 'fill'
+  if (fill) {
+    page.pushOperators(pushGraphicsState(), rectangle(options.margins.left, options.margins.bottom, usableWidth, usableHeight), clip(), endPath())
+  }
   page.drawImage(embeddedImage, {
     x: options.margins.left + (usableWidth - drawWidth) / 2,
     y: options.margins.bottom + (usableHeight - drawHeight) / 2,
     width: drawWidth,
     height: drawHeight
   })
+  if (fill) page.pushOperators(popGraphicsState())
 }
 
 export async function buildPdfFromInputs(
@@ -294,6 +330,7 @@ export async function buildPdfFromInputs(
 ): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.create()
   const orderedFiles = [...inputFiles].sort((a, b) => a.order - b.order)
+  if (!orderedFiles.length) throw new Error('Add a file before creating the PDF.')
 
   for (const inputFile of orderedFiles) {
     if (inputFile.type === 'image') {

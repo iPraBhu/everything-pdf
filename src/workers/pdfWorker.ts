@@ -1,9 +1,49 @@
 import { expose } from 'comlink'
-import { PDFDocument, rgb, degrees, StandardFonts } from 'pdf-lib'
+import {
+  PDFDocument, PDFCheckBox, PDFDict, PDFDropdown, PDFName, PDFOptionList, PDFRadioGroup, PDFTextField,
+  rgb, degrees, StandardFonts, pushGraphicsState, popGraphicsState, rectangle, clip, endPath
+} from 'pdf-lib'
 import * as pdfjsLib from 'pdfjs-dist'
+import pdfjsWorkerSrc from 'pdfjs-dist/build/pdf.worker.mjs?url'
+import { getPosterLayout } from '../lib/posterLayout'
+import { getNUpCell } from '../lib/nUpLayout'
+import { renderHeaderFooterText } from '../lib/headerFooterText'
 
 // Configure PDF.js worker
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.mjs', import.meta.url).href
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorkerSrc
+// PDF.js's automatic worker setup accesses window, which is absent here.
+let pdfjsWorkerPromise: Promise<pdfjsLib.PDFWorker> | undefined
+function getPdfJsWorker() {
+  if (!pdfjsWorkerPromise) {
+    pdfjsWorkerPromise = new Promise<pdfjsLib.PDFWorker>((resolve, reject) => {
+      const port = new Worker(pdfjsWorkerSrc, { type: 'module' })
+      const onError = (event: ErrorEvent) => {
+        port.terminate()
+        reject(new Error(event.message || 'Unable to start PDF rendering worker.'))
+      }
+      port.addEventListener('error', onError, { once: true })
+      port.addEventListener('message', () => {
+        port.removeEventListener('error', onError)
+        resolve(pdfjsLib.PDFWorker.create({ port }))
+      }, { once: true })
+    }).catch((error) => {
+      pdfjsWorkerPromise = undefined
+      throw error
+    })
+  }
+  return pdfjsWorkerPromise
+}
+
+export interface FillablePdfField {
+  name: string
+  id: string
+  type: 'text' | 'textarea' | 'checkbox' | 'select' | 'radio'
+  value: string
+  options?: string[]
+  maxLength?: number
+  required: boolean
+  readonly: boolean
+}
 
 export interface PDFWorkerAPI {
   getPageCount: (pdfData: Uint8Array) => Promise<number>
@@ -20,19 +60,19 @@ export interface PDFWorkerAPI {
   posterize: (pdfData: Uint8Array, options: any) => Promise<Uint8Array>
   interleavePages: (pdfDatas: Uint8Array[], options: any) => Promise<Uint8Array>
   compressPDF: (pdfData: Uint8Array, options: any) => Promise<Uint8Array>
-  encryptPDF: (pdfData: Uint8Array, userPassword: string, ownerPassword?: string, permissions?: any) => Promise<Uint8Array>
-  decryptPDF: (pdfData: Uint8Array, password: string) => Promise<Uint8Array>
   setMetadata: (pdfData: Uint8Array, metadata: any) => Promise<Uint8Array>
   flattenForms: (pdfData: Uint8Array) => Promise<Uint8Array>
   removeAnnotations: (pdfData: Uint8Array) => Promise<Uint8Array>
+  findBlankPages: (pdfData: Uint8Array) => Promise<number[]>
+  removePages: (pdfData: Uint8Array, pageIndices: number[]) => Promise<Uint8Array>
   sanitizePDF: (pdfData: Uint8Array, options: any) => Promise<Uint8Array>
   analyzeEncryption: (pdfData: Uint8Array) => Promise<any>
   testPassword: (pdfData: Uint8Array, password: string) => Promise<boolean>
-  detectFormFields: (pdfData: Uint8Array) => Promise<any[]>
+  detectFormFields: (pdfData: Uint8Array) => Promise<FillablePdfField[]>
   fillForms: (pdfData: Uint8Array, formData: Record<string, any>) => Promise<Uint8Array>
   convertToGrayscale: (pdfData: Uint8Array) => Promise<Uint8Array>
   convertImageToPDF: (imageData: Uint8Array, options: any) => Promise<Uint8Array>
-  convertPDFPageToImage: (pdfData: Uint8Array, pageIndex: number, format: 'png' | 'jpeg' | 'webp') => Promise<Uint8Array>
+  convertPDFPageToImage: (pdfData: Uint8Array, pageIndex: number, format: 'png' | 'jpeg' | 'webp', options?: { dpi?: number; quality?: number }) => Promise<Uint8Array>
   addInvisibleText: (pdfData: Uint8Array, pagesOcrData: any[], scale: number) => Promise<Uint8Array>
 }
 
@@ -92,7 +132,8 @@ class PDFWorker implements PDFWorkerAPI {
     }
   }
 
-  private getPdfJsDocument(pdfData: Uint8Array) {
+  private async getPdfJsDocument(pdfData: Uint8Array) {
+    const pdfjsWorker = await getPdfJsWorker()
     const CanvasFactory = class {
       create(width: number, height: number) {
         const canvas = new OffscreenCanvas(width, height)
@@ -124,8 +165,11 @@ class PDFWorker implements PDFWorkerAPI {
 
     return pdfjsLib.getDocument({
       data: pdfData.slice(),
+      worker: pdfjsWorker,
       CanvasFactory,
       FilterFactory: this.createNoopFilterFactory(),
+      standardFontDataUrl: new URL(`${import.meta.env.BASE_URL}standard_fonts/`, self.location.origin).href,
+      useWorkerFetch: true,
       disableFontFace: true,
       isOffscreenCanvasSupported: true,
       isImageDecoderSupported: false
@@ -152,7 +196,7 @@ class PDFWorker implements PDFWorkerAPI {
   private resolveTemplate(
     template: string,
     context: {
-      pageNumber: number
+      pageNumber: number | string
       totalPages: number
       filename?: string
     }
@@ -163,11 +207,61 @@ class PDFWorker implements PDFWorkerAPI {
       .replace(/\{page\}/g, String(context.pageNumber))
       .replace(/\{pageNumber\}/g, String(context.pageNumber))
       .replace(/\{n\}/g, String(context.pageNumber))
+      .replace(/\{N\}/g, String(context.pageNumber))
       .replace(/\{total\}/g, String(context.totalPages))
       .replace(/\{totalPages\}/g, String(context.totalPages))
       .replace(/\{date\}/g, now.toLocaleDateString())
       .replace(/\{time\}/g, now.toLocaleTimeString())
       .replace(/\{filename\}/g, context.filename || '')
+  }
+
+  private formatPageNumber(pageNumber: number, style: string) {
+    if (style === 'roman-upper' || style === 'roman-lower') {
+      const romanDigits: Array<[number, string]> = [
+        [1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'], [100, 'C'], [90, 'XC'],
+        [50, 'L'], [40, 'XL'], [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']
+      ]
+      let remaining = pageNumber
+      let roman = ''
+      for (const [value, symbol] of romanDigits) {
+        while (remaining >= value) {
+          roman += symbol
+          remaining -= value
+        }
+      }
+      const formatted = roman || String(pageNumber)
+      return style === 'roman-lower' ? formatted.toLowerCase() : formatted
+    }
+
+    if (style === 'alpha-upper' || style === 'alpha-lower') {
+      let remaining = pageNumber
+      let formatted = ''
+      while (remaining > 0) {
+        remaining -= 1
+        formatted = String.fromCharCode(65 + (remaining % 26)) + formatted
+        remaining = Math.floor(remaining / 26)
+      }
+      return style === 'alpha-lower' ? formatted.toLowerCase() : formatted
+    }
+
+    return String(pageNumber)
+  }
+
+  private getPageNumberFont(fontFamily: string, bold: boolean, italic: boolean) {
+    const family = fontFamily.toLowerCase()
+    if (family.includes('courier')) {
+      return bold
+        ? italic ? StandardFonts.CourierBoldOblique : StandardFonts.CourierBold
+        : italic ? StandardFonts.CourierOblique : StandardFonts.Courier
+    }
+    if (family.includes('times') || family.includes('georgia')) {
+      return bold
+        ? italic ? StandardFonts.TimesRomanBoldItalic : StandardFonts.TimesRomanBold
+        : italic ? StandardFonts.TimesRomanItalic : StandardFonts.TimesRoman
+    }
+    return bold
+      ? italic ? StandardFonts.HelveticaBoldOblique : StandardFonts.HelveticaBold
+      : italic ? StandardFonts.HelveticaOblique : StandardFonts.Helvetica
   }
 
   async getPageCount(pdfData: Uint8Array): Promise<number> {
@@ -182,10 +276,10 @@ class PDFWorker implements PDFWorkerAPI {
 
   async renderPageAsImage(pdfData: Uint8Array, pageIndex: number, options: { scale?: number; format?: 'png' | 'jpeg' } = {}): Promise<ImageData> {
     const { scale = 2.0 } = options
+    const loadingTask = await this.getPdfJsDocument(pdfData)
 
     try {
       // Load PDF with PDF.js for rendering
-      const loadingTask = this.getPdfJsDocument(pdfData)
       const pdfDocument = await loadingTask.promise
 
       // Get the specific page
@@ -214,31 +308,15 @@ class PDFWorker implements PDFWorkerAPI {
 
       // Clean up
       page.cleanup()
-      pdfDocument.destroy()
+      await pdfDocument.destroy()
 
       return imageData
 
     } catch (error) {
       console.error('Error rendering PDF page as image:', error)
-
-      // Fallback: create a simple white canvas with error text
-      const width = Math.floor(595 * scale) // A4 width in points * scale
-      const height = Math.floor(842 * scale) // A4 height in points * scale
-
-      const canvas = new OffscreenCanvas(width, height)
-      const ctx = canvas.getContext('2d')!
-
-      // Fill with white background
-      ctx.fillStyle = 'white'
-      ctx.fillRect(0, 0, width, height)
-
-      // Add error message
-      ctx.fillStyle = 'black'
-      ctx.font = `${Math.floor(16 * scale)}px Arial`
-      ctx.fillText('Page rendering failed', 50, 50)
-      ctx.fillText(`Page ${pageIndex + 1}`, 50, 80)
-
-      return ctx.getImageData(0, 0, width, height)
+      throw new Error(`Failed to render PDF page ${pageIndex + 1}: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      await loadingTask.destroy()
     }
   }
 
@@ -301,7 +379,8 @@ class PDFWorker implements PDFWorkerAPI {
 
     for (const { pageIndex, degrees: rotationDegrees } of rotations) {
       const page = pdfDoc.getPage(pageIndex)
-      page.setRotation(degrees(rotationDegrees))
+      const angle = (page.getRotation().angle + rotationDegrees) % 360
+      page.setRotation(degrees((angle + 360) % 360))
     }
 
     return await pdfDoc.save()
@@ -309,14 +388,41 @@ class PDFWorker implements PDFWorkerAPI {
 
   async addWatermark(pdfData: Uint8Array, text: string, options: any = {}): Promise<Uint8Array> {
     const pdfDoc = await PDFDocument.load(pdfData)
+    const totalPages = pdfDoc.getPageCount()
     const {
-      pageIndices = Array.from({ length: pdfDoc.getPageCount() }, (_, i) => i),
+      pageIndices: selectedPageIndices,
+      pageRange = 'all',
       fontSize = 48,
       color = { r: 0.5, g: 0.5, b: 0.5 },
       opacity = 0.3,
       rotation = 0,
-      position = 'center'
+      position = 'center',
+      fontFamily = 'Helvetica',
+      bold = false,
+      italic = false,
+      scale = 1
     } = options
+
+    const pageIndices: number[] = selectedPageIndices ?? (() => {
+      switch (pageRange) {
+        case 'odd': return Array.from({ length: Math.ceil(totalPages / 2) }, (_, index) => index * 2)
+        case 'even': return Array.from({ length: Math.floor(totalPages / 2) }, (_, index) => index * 2 + 1)
+        case 'first': return totalPages > 0 ? [0] : []
+        case 'last': return totalPages > 0 ? [totalPages - 1] : []
+        case 'all': return Array.from({ length: totalPages }, (_, index) => index)
+        default: throw new Error(`Unsupported watermark page range: ${pageRange}`)
+      }
+    })()
+    if (pageIndices.length === 0) {
+      throw new Error('Select at least one page to watermark.')
+    }
+    if (pageIndices.some((pageIndex: number) => !Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= totalPages)) {
+      throw new Error('The watermark page selection contains an invalid page.')
+    }
+
+    const font = await pdfDoc.embedFont(this.getPageNumberFont(fontFamily, bold, italic))
+    const textSize = fontSize * scale
+    const textWidth = font.widthOfTextAtSize(text, textSize)
 
     for (const pageIndex of pageIndices) {
       const page = pdfDoc.getPage(pageIndex)
@@ -324,29 +430,31 @@ class PDFWorker implements PDFWorkerAPI {
 
       let x: number, y: number
 
-      switch (position) {
-        case 'top-left':
-          x = 50; y = height - 50
-          break
-        case 'top-right':
-          x = width - 50; y = height - 50
-          break
-        case 'bottom-left':
-          x = 50; y = 50
-          break
-        case 'bottom-right':
-          x = width - 50; y = 50
+      const preset = typeof position === 'string' ? position : position.preset
+      const marginX = width * 0.05
+      const marginY = height * 0.05
+      switch (preset) {
+        case 'top-left': x = marginX; y = height - marginY - textSize; break
+        case 'top-center': x = (width - textWidth) / 2; y = height - marginY - textSize; break
+        case 'top-right': x = width - marginX - textWidth; y = height - marginY - textSize; break
+        case 'bottom-left': x = marginX; y = marginY; break
+        case 'bottom-center': x = (width - textWidth) / 2; y = marginY; break
+        case 'bottom-right': x = width - marginX - textWidth; y = marginY; break
+        case 'custom':
+          x = width * ((position.x ?? 50) / 100) - textWidth / 2
+          y = height * (1 - (position.y ?? 50) / 100) - textSize / 2
           break
         case 'center':
         default:
-          x = width / 2; y = height / 2
+          x = (width - textWidth) / 2; y = (height - textSize) / 2
           break
       }
 
       page.drawText(text, {
         x,
         y,
-        size: fontSize,
+        size: textSize,
+        font,
         color: rgb(color.r, color.g, color.b),
         opacity,
         rotate: degrees(rotation),
@@ -358,18 +466,33 @@ class PDFWorker implements PDFWorkerAPI {
 
   async addPageNumbers(pdfData: Uint8Array, options: any = {}): Promise<Uint8Array> {
     const pdfDoc = await PDFDocument.load(pdfData)
-    const font = await pdfDoc.embedFont(StandardFonts.Helvetica)
     const {
       pageIndices = Array.from({ length: pdfDoc.getPageCount() }, (_, i) => i),
       startNumber = 1,
       fontSize = 12,
       color = { r: 0, g: 0, b: 0 },
       position = 'bottom-center',
-      format = '{page}' // Can be '{page}', '{page} of {total}', etc.
+      format = '{page}',
+      pattern,
+      numberingStyle = 'numeric',
+      prefix = '',
+      suffix = '',
+      fontFamily = 'Helvetica',
+      bold = false,
+      italic = false,
+      underline = false,
+      marginX = 50,
+      marginY = 30
     } = options
+    if (pageIndices.length === 0) {
+      throw new Error('Select at least one page to number.')
+    }
+
+    const font = await pdfDoc.embedFont(this.getPageNumberFont(fontFamily, bold, italic))
     const normalizedColor = this.normalizeColor(color)
 
     const totalPages = pdfDoc.getPageCount()
+    const template = pattern || format
 
     for (let i = 0; i < pageIndices.length; i++) {
       const pageIndex = pageIndices[i]
@@ -377,33 +500,43 @@ class PDFWorker implements PDFWorkerAPI {
       const { width, height } = page.getSize()
 
       const pageNumber = startNumber + i
-      const text = this.resolveTemplate(format, {
-        pageNumber,
+      const numberLabel = `${prefix}${this.formatPageNumber(pageNumber, numberingStyle)}${suffix}`
+      const text = this.resolveTemplate(template, {
+        pageNumber: numberLabel,
         totalPages
       })
       const textWidth = font.widthOfTextAtSize(text, fontSize)
 
       let x: number, y: number
+      const horizontalMargin = Math.max(0, marginX)
+      const verticalMargin = Math.max(0, marginY)
 
       switch (position) {
         case 'top-left':
-          x = 50; y = height - 30
+          x = horizontalMargin; y = height - verticalMargin - fontSize
           break
         case 'top-center':
-          x = (width - textWidth) / 2; y = height - 30
+          x = (width - textWidth) / 2; y = height - verticalMargin - fontSize
           break
         case 'top-right':
-          x = width - 50 - textWidth; y = height - 30
+          x = width - horizontalMargin - textWidth; y = height - verticalMargin - fontSize
           break
         case 'bottom-left':
-          x = 50; y = 30
+          x = horizontalMargin; y = verticalMargin
           break
         case 'bottom-right':
-          x = width - 50 - textWidth; y = 30
+          x = width - horizontalMargin - textWidth; y = verticalMargin
           break
+        case 'left':
+          x = horizontalMargin; y = verticalMargin
+          break
+        case 'right':
+          x = width - horizontalMargin - textWidth; y = verticalMargin
+          break
+        case 'center':
         case 'bottom-center':
         default:
-          x = (width - textWidth) / 2; y = 30
+          x = (width - textWidth) / 2; y = verticalMargin
           break
       }
 
@@ -414,6 +547,14 @@ class PDFWorker implements PDFWorkerAPI {
         font,
         color: rgb(normalizedColor.r, normalizedColor.g, normalizedColor.b),
       })
+      if (underline) {
+        page.drawLine({
+          start: { x, y: y - 2 },
+          end: { x: x + textWidth, y: y - 2 },
+          thickness: Math.max(0.5, fontSize / 24),
+          color: rgb(normalizedColor.r, normalizedColor.g, normalizedColor.b)
+        })
+      }
     }
 
     return await pdfDoc.save()
@@ -421,94 +562,54 @@ class PDFWorker implements PDFWorkerAPI {
 
   async addHeadersFooters(pdfData: Uint8Array, options: any = {}): Promise<Uint8Array> {
     const pdfDoc = await PDFDocument.load(pdfData)
-    const font = await pdfDoc.embedFont(StandardFonts.Helvetica)
     const {
-      pageIndices = Array.from({ length: pdfDoc.getPageCount() }, (_, i) => i),
-      header = { left: '', center: '', right: '' },
-      footer = { left: '', center: '', right: '' },
+      pageIndices = pdfDoc.getPageIndices(),
+      header = {},
+      footer = {},
       fontSize = 10,
-      color = { r: 0, g: 0, b: 0 },
+      fontFamily = 'Helvetica',
+      bold = false,
+      italic = false,
+      color = '#000000',
       marginTop = 30,
       marginBottom = 30,
       leftMargin = 50,
       rightMargin = 50,
-      filename = ''
+      filename = '',
+      dateFormat,
+      timeFormat
     } = options
+    if (pageIndices.length === 0) throw new Error('Select at least one page.')
+    const font = await pdfDoc.embedFont(this.getPageNumberFont(fontFamily, bold, italic))
     const normalizedColor = this.normalizeColor(color)
-    const totalPages = pdfDoc.getPageCount()
-
-    for (let i = 0; i < pageIndices.length; i++) {
-      const pageIndex = pageIndices[i]
+    const textColor = rgb(normalizedColor.r, normalizedColor.g, normalizedColor.b)
+    const context = {
+      filename, dateFormat, timeFormat, totalPages: pdfDoc.getPageCount(), now: new Date(),
+      author: pdfDoc.getAuthor(), title: pdfDoc.getTitle(), subject: pdfDoc.getSubject(), creator: pdfDoc.getCreator()
+    }
+    let didStamp = false
+    for (const pageIndex of pageIndices) {
       const page = pdfDoc.getPage(pageIndex)
-      const { width, height } = page.getSize()
-      const pageNumber = pageIndex + 1
-
-      const headerLeft = this.resolveTemplate(header.left || '', { pageNumber, totalPages, filename })
-      const headerCenter = this.resolveTemplate(header.center || '', { pageNumber, totalPages, filename })
-      const headerRight = this.resolveTemplate(header.right || '', { pageNumber, totalPages, filename })
-      const footerLeft = this.resolveTemplate(footer.left || '', { pageNumber, totalPages, filename })
-      const footerCenter = this.resolveTemplate(footer.center || '', { pageNumber, totalPages, filename })
-      const footerRight = this.resolveTemplate(footer.right || '', { pageNumber, totalPages, filename })
-
-      // Draw header
-      if (headerLeft) {
-        page.drawText(headerLeft, {
-          x: leftMargin,
-          y: height - marginTop,
-          size: fontSize,
-          font,
-          color: rgb(normalizedColor.r, normalizedColor.g, normalizedColor.b),
-        })
-      }
-      if (headerCenter) {
-        page.drawText(headerCenter, {
-          x: (width - font.widthOfTextAtSize(headerCenter, fontSize)) / 2,
-          y: height - marginTop,
-          size: fontSize,
-          font,
-          color: rgb(normalizedColor.r, normalizedColor.g, normalizedColor.b),
-        })
-      }
-      if (headerRight) {
-        page.drawText(headerRight, {
-          x: width - rightMargin - font.widthOfTextAtSize(headerRight, fontSize),
-          y: height - marginTop,
-          size: fontSize,
-          font,
-          color: rgb(normalizedColor.r, normalizedColor.g, normalizedColor.b),
-        })
-      }
-
-      // Draw footer
-      if (footerLeft) {
-        page.drawText(footerLeft, {
-          x: leftMargin,
-          y: marginBottom,
-          size: fontSize,
-          font,
-          color: rgb(normalizedColor.r, normalizedColor.g, normalizedColor.b),
-        })
-      }
-      if (footerCenter) {
-        page.drawText(footerCenter, {
-          x: (width - font.widthOfTextAtSize(footerCenter, fontSize)) / 2,
-          y: marginBottom,
-          size: fontSize,
-          font,
-          color: rgb(normalizedColor.r, normalizedColor.g, normalizedColor.b),
-        })
-      }
-      if (footerRight) {
-        page.drawText(footerRight, {
-          x: width - rightMargin - font.widthOfTextAtSize(footerRight, fontSize),
-          y: marginBottom,
-          size: fontSize,
-          font,
-          color: rgb(normalizedColor.r, normalizedColor.g, normalizedColor.b),
-        })
+      const box = page.getCropBox()
+      const angle = ((page.getRotation().angle % 360) + 360) % 360
+      const width = angle % 180 ? box.height : box.width
+      const height = angle % 180 ? box.width : box.height
+      for (const [band, y] of [[header, height - marginTop], [footer, marginBottom]] as const) {
+        for (const alignment of ['left', 'center', 'right'] as const) {
+          const text = renderHeaderFooterText(band[alignment] || '', { ...context, pageNumber: pageIndex + 1 })
+          if (!text.trim()) continue
+          const textWidth = font.widthOfTextAtSize(text, fontSize)
+          const x = alignment === 'left' ? leftMargin
+            : alignment === 'right' ? width - rightMargin - textWidth : (width - textWidth) / 2
+          const [pdfX, pdfY] = angle === 90 ? [box.width - y, x]
+            : angle === 180 ? [box.width - x, box.height - y]
+            : angle === 270 ? [y, box.height - x] : [x, y]
+          page.drawText(text, { x: box.x + pdfX, y: box.y + pdfY, rotate: degrees(angle), size: fontSize, font, color: textColor })
+          didStamp = true
+        }
       }
     }
-
+    if (!didStamp) throw new Error('Enter header or footer text that resolves to a visible value.')
     return await pdfDoc.save()
   }
 
@@ -530,82 +631,79 @@ class PDFWorker implements PDFWorkerAPI {
     const {
       cols = 2,
       rows = 2,
-      pageOrder = 'horizontal', // 'horizontal' | 'vertical'
+      pageOrder = 'horizontal',
+      fillOrder = 'row-first',
+      startPosition = 'top-left',
       spacing = 10,
       margin = 20,
-      orientation = 'auto', // 'auto' | 'portrait' | 'landscape'
-      scaling = 'fit', // 'fit' | 'fill' | 'custom'
+      gutterH = spacing,
+      gutterV = spacing,
+      units = 'points',
+      orientation = 'auto',
+      scaling = 'fit',
       customScale = 1.0,
       border = { width: 0, color: '#000000' },
+      borderStyle = 'solid',
       backgroundColor = '#ffffff',
       addPageNumbers = false,
-      centerPages = true
+      pageNumbers,
+      centerPages = true,
+      maintainAspectRatio = true,
+      paperSize = 'Letter',
+      customWidth,
+      customHeight,
+      booklet = false
     } = options
 
-    const outputPdf = await PDFDocument.create()
+    if (pdfDatas.length === 0 || !Number.isInteger(rows) || !Number.isInteger(cols) || rows < 1 || cols < 1) {
+      throw new Error('Choose at least one PDF page and a valid row and column count.')
+    }
 
-    // Merge all input PDFs into one source PDF
+    const outputPdf = await PDFDocument.create()
     const mergedSourcePdf = await PDFDocument.create()
     for (const pdfData of pdfDatas) {
       const sourcePdf = await PDFDocument.load(pdfData)
-      const pageCount = sourcePdf.getPageCount()
-      const pageIndices = Array.from({ length: pageCount }, (_, i) => i)
-      const copiedPages = await mergedSourcePdf.copyPages(sourcePdf, pageIndices)
+      const copiedPages = await mergedSourcePdf.copyPages(sourcePdf, sourcePdf.getPageIndices())
       copiedPages.forEach(page => mergedSourcePdf.addPage(page))
     }
 
     const sourcePageCount = mergedSourcePdf.getPageCount()
     if (sourcePageCount === 0) {
-      return await outputPdf.save()
+      throw new Error('The selected PDFs do not contain any pages.')
     }
 
-    // Get first page dimensions for auto-orientation
-    const firstPage = mergedSourcePdf.getPage(0)
-    const { width: sourceWidth, height: sourceHeight } = firstPage.getSize()
-
-    // Determine page size and orientation
-    let pageWidth: number, pageHeight: number
-    if (orientation === 'auto') {
-      // Auto-detect based on source page aspect ratio
-      const sourceIsLandscape = sourceWidth > sourceHeight
-      const layoutIsWide = cols > rows
-      if (sourceIsLandscape === layoutIsWide) {
-        pageWidth = 792; pageHeight = 612 // Letter landscape
-      } else {
-        pageWidth = 612; pageHeight = 792 // Letter portrait
-      }
-    } else if (orientation === 'landscape') {
-      pageWidth = 792; pageHeight = 612
-    } else {
-      pageWidth = 612; pageHeight = 792
+    const paperSizes: Record<string, [number, number]> = {
+      A4: [210, 297], Letter: [215.9, 279.4], Legal: [215.9, 355.6],
+      A3: [297, 420], A5: [148, 210], Custom: [customWidth, customHeight]
     }
+    const paper = paperSizes[paperSize]
+    if (!paper || paper.some(value => !Number.isFinite(value) || value <= 0)) {
+      throw new Error('Choose a valid output paper size.')
+    }
+    const pointsPerUnit = units === 'mm' ? 72 / 25.4 : units === 'inches' ? 72 : 1
+    const paperPoints = paper.map(value => value * 72 / 25.4)
+    const isLandscape = orientation === 'auto' ? cols > rows : orientation === 'landscape'
+    const pageWidth = isLandscape ? Math.max(...paperPoints) : Math.min(...paperPoints)
+    const pageHeight = isLandscape ? Math.min(...paperPoints) : Math.max(...paperPoints)
+    const outerMargin = margin * pointsPerUnit
+    const horizontalSpacing = gutterH * pointsPerUnit
+    const verticalSpacing = gutterV * pointsPerUnit
 
-    const pagesPerSheet = cols * rows
-    const totalSheets = Math.ceil(sourcePageCount / pagesPerSheet)
-
-    // Parse background color
-    const bgColor = backgroundColor.startsWith('#')
-      ? {
-        r: parseInt(backgroundColor.slice(1, 3), 16) / 255,
-        g: parseInt(backgroundColor.slice(3, 5), 16) / 255,
-        b: parseInt(backgroundColor.slice(5, 7), 16) / 255
-      }
-      : { r: 1, g: 1, b: 1 }
-
-    // Parse border color
-    const borderColor = border.color.startsWith('#')
-      ? {
-        r: parseInt(border.color.slice(1, 3), 16) / 255,
-        g: parseInt(border.color.slice(3, 5), 16) / 255,
-        b: parseInt(border.color.slice(5, 7), 16) / 255
-      }
-      : { r: 0, g: 0, b: 0 }
+    const pagesPerSheet = booklet ? 2 : cols * rows
+    const bookletPageCount = booklet ? Math.ceil(sourcePageCount / 4) * 4 : sourcePageCount
+    const totalSheets = booklet ? bookletPageCount / 2 : Math.ceil(sourcePageCount / pagesPerSheet)
+    const bgColor = this.normalizeColor(backgroundColor, { r: 1, g: 1, b: 1 })
+    const borderColor = this.normalizeColor(border.color, { r: 0, g: 0, b: 0 })
+    const numberSettings = pageNumbers || { enabled: addPageNumbers, format: 'original' }
+    const numberFont = numberSettings.enabled && numberSettings.format !== 'none'
+      ? await outputPdf.embedFont(StandardFonts.Helvetica)
+      : null
+    const numberColor = this.normalizeColor(numberSettings.color, { r: 0, g: 0, b: 0 })
 
     for (let sheet = 0; sheet < totalSheets; sheet++) {
       const outputPage = outputPdf.addPage([pageWidth, pageHeight])
 
-      // Fill background color
-      if (backgroundColor !== '#ffffff') {
+      if (backgroundColor.toLowerCase() !== '#ffffff') {
         outputPage.drawRectangle({
           x: 0,
           y: 0,
@@ -615,85 +713,106 @@ class PDFWorker implements PDFWorkerAPI {
         })
       }
 
-      const cellWidth = (pageWidth - 2 * margin - (cols - 1) * spacing) / cols
-      const cellHeight = (pageHeight - 2 * margin - (rows - 1) * spacing) / rows
+      const cellWidth = (pageWidth - 2 * outerMargin - (cols - 1) * horizontalSpacing) / cols
+      const cellHeight = (pageHeight - 2 * outerMargin - (rows - 1) * verticalSpacing) / rows
+      if (cellWidth <= 0 || cellHeight <= 0) {
+        throw new Error('Margins and gutters are too large for the selected paper size.')
+      }
+      const sheetStart = sheet * pagesPerSheet
+      const pageIndices: Array<number | null> = booklet
+        ? (() => {
+            const sheetNumber = Math.floor(sheet / 2)
+            const sidePageIndices = sheet % 2 === 0
+              ? [bookletPageCount - 1 - sheetNumber, sheetNumber]
+              : [sheetNumber + 1, bookletPageCount - 2 - sheetNumber]
+            return sidePageIndices.map(pageIndex => pageIndex < sourcePageCount ? pageIndex : null)
+          })()
+        : Array.from(
+            { length: Math.min(pagesPerSheet, sourcePageCount - sheetStart) },
+            (_, index) => sheetStart + index
+          )
+      const basePageOrder = String(pageOrder).replace('reverse-', '')
+      if (!booklet && String(pageOrder).startsWith('reverse-')) pageIndices.reverse()
+      const verticalOrder = !booklet && (fillOrder === 'column-first' || basePageOrder === 'vertical')
 
-      for (let pos = 0; pos < pagesPerSheet; pos++) {
-        let sourcePageIndex: number
-
-        // Calculate source page index based on page order
-        if (pageOrder === 'vertical') {
-          const col = Math.floor(pos / rows)
-          const row = pos % rows
-          sourcePageIndex = sheet * pagesPerSheet + col * rows + row
-        } else {
-          sourcePageIndex = sheet * pagesPerSheet + pos
-        }
-
-        if (sourcePageIndex >= sourcePageCount) break
+      for (let pos = 0; pos < pageIndices.length; pos++) {
+        const sourcePageIndex = pageIndices[pos]
+        if (sourcePageIndex === null) continue
 
         const sourcePage = mergedSourcePdf.getPage(sourcePageIndex)
         const [embeddedPage] = await outputPdf.embedPages([sourcePage])
-
-        const col = pageOrder === 'vertical' ? Math.floor(pos / rows) : pos % cols
-        const row = pageOrder === 'vertical' ? pos % rows : Math.floor(pos / cols)
-
-        let x = margin + col * (cellWidth + spacing)
-        let y = pageHeight - margin - (row + 1) * cellHeight - row * spacing
-
-        // Calculate scaling
+        const { col, row } = getNUpCell(pos, rows, cols, verticalOrder, booklet ? 'top-left' : startPosition)
+        const cellX = outerMargin + col * (cellWidth + horizontalSpacing)
+        const cellY = pageHeight - outerMargin - (row + 1) * cellHeight - row * verticalSpacing
+        let x = cellX
+        let y = cellY
         const { width: originalWidth, height: originalHeight } = sourcePage.getSize()
-        let scaleX = cellWidth / originalWidth
-        let scaleY = cellHeight / originalHeight
-
-        if (scaling === 'fit') {
-          const scale = Math.min(scaleX, scaleY)
-          scaleX = scaleY = scale
-        } else if (scaling === 'custom') {
-          scaleX = scaleY = customScale
+        const fitScale = Math.min(cellWidth / originalWidth, cellHeight / originalHeight)
+        let scaleX: number
+        let scaleY: number
+        if (scaling === 'custom') {
+          scaleX = customScale
+          scaleY = customScale
+        } else if (scaling === 'actual-size') {
+          scaleX = Math.min(1, fitScale)
+          scaleY = scaleX
+        } else if (scaling === 'fill') {
+          scaleX = Math.max(cellWidth / originalWidth, cellHeight / originalHeight)
+          scaleY = scaleX
+        } else if (scaling === 'fit' && maintainAspectRatio) {
+          scaleX = fitScale
+          scaleY = fitScale
+        } else {
+          scaleX = cellWidth / originalWidth
+          scaleY = cellHeight / originalHeight
         }
-        // For 'fill', use different scales for X and Y (already set)
-
         const scaledWidth = originalWidth * scaleX
         const scaledHeight = originalHeight * scaleY
-
-        // Center the page in the cell if requested
         if (centerPages) {
           x += (cellWidth - scaledWidth) / 2
           y += (cellHeight - scaledHeight) / 2
         }
 
-        // Draw the embedded page
+        if (scaling === 'fill') {
+          outputPage.pushOperators(pushGraphicsState(), rectangle(cellX, cellY, cellWidth, cellHeight), clip(), endPath())
+        }
         outputPage.drawPage(embeddedPage, {
           x,
           y,
           width: scaledWidth,
           height: scaledHeight
         })
+        if (scaling === 'fill') outputPage.pushOperators(popGraphicsState())
 
-        // Draw border if specified
         if (border.width > 0) {
           outputPage.drawRectangle({
-            x: margin + col * (cellWidth + spacing),
-            y: pageHeight - margin - (row + 1) * cellHeight - row * spacing,
+            x: cellX,
+            y: cellY,
             width: cellWidth,
             height: cellHeight,
             borderColor: rgb(borderColor.r, borderColor.g, borderColor.b),
-            borderWidth: border.width
+            borderWidth: border.width,
+            borderDashArray: borderStyle === 'dashed' ? [6, 4] : borderStyle === 'dotted' ? [1, 3] : undefined
           })
         }
 
-        // Add page numbers if requested
-        if (addPageNumbers) {
-          const pageNumber = sourcePageIndex + 1
-          const numberX = margin + col * (cellWidth + spacing) + cellWidth / 2
-          const numberY = pageHeight - margin - (row + 1) * cellHeight - row * spacing - 15
-
-          outputPage.drawText(pageNumber.toString(), {
+        if (numberFont) {
+          const number = !booklet && numberSettings.format === 'sequential' ? sheetStart + pos + 1 : sourcePageIndex + 1
+          const label = String(number)
+          const size = numberSettings.fontSize || 8
+          const textWidth = numberFont.widthOfTextAtSize(label, size)
+          const numberX = cellX + (cellWidth - textWidth) / 2
+          const numberY = numberSettings.position === 'outside'
+            ? Math.max(2, cellY + cellHeight - size - 2)
+            : numberSettings.position === 'margin'
+              ? Math.max(2, cellY - size - 2)
+              : cellY + 3
+          outputPage.drawText(label, {
             x: numberX,
             y: numberY,
-            size: 8,
-            color: rgb(0, 0, 0)
+            size,
+            font: numberFont,
+            color: rgb(numberColor.r, numberColor.g, numberColor.b)
           })
         }
       }
@@ -707,6 +826,7 @@ class PDFWorker implements PDFWorkerAPI {
       scaleMode = 'fit',
       customScale = 2.0,
       tileSize = { width: 595, height: 842 }, // A4 by default
+      orientation = 'auto',
       overlap = 20,
       margin = 20,
       addCutLines = true,
@@ -714,14 +834,13 @@ class PDFWorker implements PDFWorkerAPI {
       cutLineColor = '#cccccc',
       addLabels = true,
       labelPosition = 'corner'
-      // outputFormat - used for future enhancements
     } = options
 
     const sourcePdf = await PDFDocument.load(pdfData)
     const sourcePageCount = sourcePdf.getPageCount()
 
     if (sourcePageCount === 0) {
-      return await sourcePdf.save()
+      throw new Error('The PDF has no pages to tile.')
     }
 
     const outputPdf = await PDFDocument.create()
@@ -737,49 +856,28 @@ class PDFWorker implements PDFWorkerAPI {
 
     for (let pageIndex = 0; pageIndex < sourcePageCount; pageIndex++) {
       const sourcePage = sourcePdf.getPage(pageIndex)
-      const { width: sourceWidth, height: sourceHeight } = sourcePage.getSize()
-
-      // Calculate scale factor
-      let scale: number
-      if (scaleMode === 'custom') {
-        scale = customScale
-      } else {
-        // Auto-fit: scale to fit at least 2x2 tiles
-        scale = Math.max(2, Math.ceil(Math.max(sourceWidth / tileSize.width, sourceHeight / tileSize.height)))
-      }
-
-      const scaledWidth = sourceWidth * scale
-      const scaledHeight = sourceHeight * scale
-
-      // Calculate number of tiles needed
-      const tilesX = Math.ceil((scaledWidth - overlap) / (tileSize.width - overlap))
-      const tilesY = Math.ceil((scaledHeight - overlap) / (tileSize.height - overlap))
-
-      // Create tiles
+      const box = sourcePage.getCropBox()
+      const angle = ((sourcePage.getRotation().angle % 360) + 360) % 360
+      const swapped = angle % 180 !== 0
+      const visualSize = { width: swapped ? box.height : box.width, height: swapped ? box.width : box.height }
+      const layout = getPosterLayout(visualSize, { tileSize, orientation, margin, overlap, scaleMode, customScale })
+      const { cols: tilesX, rows: tilesY, width, height, printWidth, printHeight, scale, stepX, stepY, scaledHeight } = layout
+      const embeddedPage = await outputPdf.embedPage(sourcePage, {
+        left: box.x, right: box.x + box.width, bottom: box.y, top: box.y + box.height
+      })
       for (let tileY = 0; tileY < tilesY; tileY++) {
         for (let tileX = 0; tileX < tilesX; tileX++) {
-          const tilePage = outputPdf.addPage([tileSize.width, tileSize.height])
-
-          // Calculate the source area for this tile
-          const tileStartX = tileX * (tileSize.width - overlap)
-          const tileStartY = tileY * (tileSize.height - overlap)
-
-          // Calculate the portion of the scaled page to show
-          const scaleX = scaledWidth / sourceWidth
-          const scaleY = scaledHeight / sourceHeight
-
-          // Position the source page to show the correct portion
-          const offsetX = -tileStartX / scaleX + margin
-          const offsetY = tileSize.height - tileStartY / scaleY - sourceHeight * scaleY + margin
-
-          // Embed and draw the source page
-          const [embeddedPage] = await outputPdf.embedPages([sourcePage])
+          const tilePage = outputPdf.addPage([width, height])
+          const x = margin - tileX * stepX
+          const y = height - margin - scaledHeight + tileY * stepY
+          const shiftX = angle === 180 ? box.width : angle === 270 ? box.height : 0
+          const shiftY = angle === 90 ? box.width : angle === 180 ? box.height : 0
+          tilePage.pushOperators(pushGraphicsState(), rectangle(margin, margin, printWidth, printHeight), clip(), endPath())
           tilePage.drawPage(embeddedPage, {
-            x: offsetX,
-            y: offsetY,
-            width: sourceWidth * scaleX,
-            height: sourceHeight * scaleY
+            x: x + shiftX * scale, y: y + shiftY * scale,
+            width: box.width * scale, height: box.height * scale, rotate: degrees(-angle)
           })
+          tilePage.pushOperators(popGraphicsState())
 
           // Add cut lines if requested
           if (addCutLines) {
@@ -789,10 +887,11 @@ class PDFWorker implements PDFWorkerAPI {
             tilePage.drawRectangle({
               x: margin,
               y: margin,
-              width: tileSize.width - 2 * margin,
-              height: tileSize.height - 2 * margin,
+              width: width - 2 * margin,
+              height: height - 2 * margin,
               borderColor: rgb(cutColor.r, cutColor.g, cutColor.b),
-              borderWidth: lineWidth
+              borderWidth: lineWidth,
+              borderDashArray: cutLineStyle === 'dashed' ? [5, 5] : cutLineStyle === 'dotted' ? [2, 2] : undefined
             })
 
             // Draw overlap indicators if there's overlap
@@ -801,7 +900,7 @@ class PDFWorker implements PDFWorkerAPI {
               if (tileX > 0) {
                 tilePage.drawLine({
                   start: { x: margin + overlap, y: margin },
-                  end: { x: margin + overlap, y: tileSize.height - margin },
+                  end: { x: margin + overlap, y: height - margin },
                   color: rgb(cutColor.r, cutColor.g, cutColor.b),
                   thickness: lineWidth,
                   dashArray: cutLineStyle === 'dashed' ? [5, 5] : cutLineStyle === 'dotted' ? [2, 2] : undefined
@@ -811,8 +910,8 @@ class PDFWorker implements PDFWorkerAPI {
               // Top overlap
               if (tileY > 0) {
                 tilePage.drawLine({
-                  start: { x: margin, y: tileSize.height - margin - overlap },
-                  end: { x: tileSize.width - margin, y: tileSize.height - margin - overlap },
+                  start: { x: margin, y: height - margin - overlap },
+                  end: { x: width - margin, y: height - margin - overlap },
                   color: rgb(cutColor.r, cutColor.g, cutColor.b),
                   thickness: lineWidth,
                   dashArray: cutLineStyle === 'dashed' ? [5, 5] : cutLineStyle === 'dotted' ? [2, 2] : undefined
@@ -823,15 +922,15 @@ class PDFWorker implements PDFWorkerAPI {
 
           // Add labels if requested
           if (addLabels) {
-            const label = `${String.fromCharCode(65 + tileY)}${tileX + 1}` // A1, A2, B1, B2, etc.
+            const label = `R${tileY + 1} C${tileX + 1}`
             const fontSize = 12
 
             let labelX: number, labelY: number
             if (labelPosition === 'corner') {
-              labelX = tileSize.width - margin - 30
-              labelY = tileSize.height - margin - 15
+              labelX = width - margin - 30
+              labelY = height - margin - 15
             } else {
-              labelX = tileSize.width - margin - 30
+              labelX = width - margin - 30
               labelY = margin + 5
             }
 
@@ -860,54 +959,57 @@ class PDFWorker implements PDFWorkerAPI {
     return await outputPdf.save()
   }
 
+  private async isPageBlank(pdfData: Uint8Array, pageIndex: number): Promise<boolean> {
+    const imageData = await this.renderPageAsImage(pdfData, pageIndex, { scale: 0.25 })
+    const pixels = imageData.data
+    for (let index = 0; index < pixels.length; index += 4) {
+      if (pixels[index + 3] > 8 && (pixels[index] < 250 || pixels[index + 1] < 250 || pixels[index + 2] < 250)) {
+        return false
+      }
+    }
+    return true
+  }
+
   async interleavePages(pdfDatas: Uint8Array[], options: any = {}): Promise<Uint8Array> {
     const {
       mode = 'zip',
       customPattern = [1, 2, 1, 2],
       insertAfter = 1,
-      skipBlankPages = false
-      // preserveOrder - used for future enhancements
+      skipBlankPages = false,
+      preserveOrder = true
     } = options
 
     const outputPdf = await PDFDocument.create()
     const sourcePdfs = await Promise.all(pdfDatas.map(data => PDFDocument.load(data)))
 
     if (sourcePdfs.length === 0) {
-      return await outputPdf.save()
+      throw new Error('Select at least one PDF to interleave.')
     }
 
-    // Collect all pages from source PDFs
-    const allSourcePages: Array<{ pdfIndex: number; pageIndex: number; page: any }> = []
-
+    const pageIndicesByDocument: number[][] = []
     for (let pdfIndex = 0; pdfIndex < sourcePdfs.length; pdfIndex++) {
       const pdf = sourcePdfs[pdfIndex]
       const pageCount = pdf.getPageCount()
+      const pageIndices: number[] = []
 
       for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
-        const page = pdf.getPage(pageIndex)
-
-        // Skip blank pages if requested (simplified check)
-        if (skipBlankPages) {
-          // This is a simplified blank page detection
-          // In a full implementation, you would analyze page content
-          const { width, height } = page.getSize()
-          if (width === 0 || height === 0) continue
-        }
-
-        allSourcePages.push({ pdfIndex, pageIndex, page })
+        if (skipBlankPages && await this.isPageBlank(pdfDatas[pdfIndex], pageIndex)) continue
+        pageIndices.push(pageIndex)
       }
+      if (!preserveOrder) pageIndices.reverse()
+      pageIndicesByDocument.push(pageIndices)
     }
 
     let pagesToAdd: Array<{ pdfIndex: number; pageIndex: number }> = []
 
     switch (mode) {
       case 'zip': {
-        // Alternate pages from each document
-        const maxPages = Math.max(...sourcePdfs.map(pdf => pdf.getPageCount()))
+        const maxPages = Math.max(...pageIndicesByDocument.map(indices => indices.length))
         for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
           for (let pdfIndex = 0; pdfIndex < sourcePdfs.length; pdfIndex++) {
-            if (pageIndex < sourcePdfs[pdfIndex].getPageCount()) {
-              pagesToAdd.push({ pdfIndex, pageIndex })
+            const sourcePageIndex = pageIndicesByDocument[pdfIndex][pageIndex]
+            if (sourcePageIndex !== undefined) {
+              pagesToAdd.push({ pdfIndex, pageIndex: sourcePageIndex })
             }
           }
         }
@@ -915,10 +1017,8 @@ class PDFWorker implements PDFWorkerAPI {
       }
 
       case 'alternate': {
-        // Add all pages from first document, then all from second, etc.
         for (let pdfIndex = 0; pdfIndex < sourcePdfs.length; pdfIndex++) {
-          const pageCount = sourcePdfs[pdfIndex].getPageCount()
-          for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+          for (const pageIndex of pageIndicesByDocument[pdfIndex]) {
             pagesToAdd.push({ pdfIndex, pageIndex })
           }
         }
@@ -926,62 +1026,61 @@ class PDFWorker implements PDFWorkerAPI {
       }
 
       case 'burst': {
-        // Insert pages from other documents at specific position in main document
-        const mainPdf = sourcePdfs[0]
-        const mainPageCount = mainPdf.getPageCount()
-
-        // Add pages before insertion point
-        for (let pageIndex = 0; pageIndex < Math.min(insertAfter, mainPageCount); pageIndex++) {
+        const mainPages = pageIndicesByDocument[0]
+        const splitIndex = Math.max(0, Math.min(mainPages.length, insertAfter))
+        for (const pageIndex of mainPages.slice(0, splitIndex)) {
           pagesToAdd.push({ pdfIndex: 0, pageIndex })
         }
-
-        // Insert pages from other documents
         for (let pdfIndex = 1; pdfIndex < sourcePdfs.length; pdfIndex++) {
-          const pageCount = sourcePdfs[pdfIndex].getPageCount()
-          for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+          for (const pageIndex of pageIndicesByDocument[pdfIndex]) {
             pagesToAdd.push({ pdfIndex, pageIndex })
           }
         }
-
-        // Add remaining pages from main document
-        for (let pageIndex = insertAfter; pageIndex < mainPageCount; pageIndex++) {
+        for (const pageIndex of mainPages.slice(splitIndex)) {
           pagesToAdd.push({ pdfIndex: 0, pageIndex })
         }
         break
       }
 
       case 'custom': {
-        // Follow custom pattern
-        let patternIndex = 0
-        const maxPagesPerDoc = sourcePdfs.map(pdf => pdf.getPageCount())
+        if (!Array.isArray(customPattern) || customPattern.length === 0) {
+          throw new Error('Add at least one document to the interleave pattern.')
+        }
+        const maxPagesPerDoc = pageIndicesByDocument.map(indices => indices.length)
         const currentPageIndex = new Array(sourcePdfs.length).fill(0)
+        const patternedDocuments = new Set<number>(customPattern.filter(
+          (index: number) => Number.isInteger(index) && index >= 1 && index <= sourcePdfs.length
+        ))
+        if (maxPagesPerDoc.some((count, index) => count > 0 && !patternedDocuments.has(index + 1))) {
+          throw new Error('The interleave pattern must include every selected PDF that has pages.')
+        }
 
-        while (patternIndex < customPattern.length && currentPageIndex.some((idx, docIdx) => idx < maxPagesPerDoc[docIdx])) {
+        let patternIndex = 0
+        while (currentPageIndex.some((idx, docIdx) => idx < maxPagesPerDoc[docIdx])) {
           const docIndex = customPattern[patternIndex] - 1 // Convert to 0-based
 
           if (docIndex >= 0 && docIndex < sourcePdfs.length && currentPageIndex[docIndex] < maxPagesPerDoc[docIndex]) {
-            pagesToAdd.push({ pdfIndex: docIndex, pageIndex: currentPageIndex[docIndex] })
+            const pageIndex = pageIndicesByDocument[docIndex][currentPageIndex[docIndex]]
+            pagesToAdd.push({ pdfIndex: docIndex, pageIndex })
             currentPageIndex[docIndex]++
           }
 
           patternIndex = (patternIndex + 1) % customPattern.length
-
-          // Prevent infinite loop
-          if (pagesToAdd.length > 10000) break
         }
         break
       }
+      default:
+        throw new Error(`Unsupported interleave mode: ${mode}`)
     }
 
-    // Copy and add pages to output PDF
+    if (pagesToAdd.length === 0) {
+      throw new Error('No pages were available to interleave.')
+    }
+
     for (const { pdfIndex, pageIndex } of pagesToAdd) {
-      try {
-        const sourcePdf = sourcePdfs[pdfIndex]
-        const [copiedPage] = await outputPdf.copyPages(sourcePdf, [pageIndex])
-        outputPdf.addPage(copiedPage)
-      } catch (error) {
-        console.warn(`Error copying page ${pageIndex} from document ${pdfIndex}:`, error)
-      }
+      const sourcePdf = sourcePdfs[pdfIndex]
+      const [copiedPage] = await outputPdf.copyPages(sourcePdf, [pageIndex])
+      outputPdf.addPage(copiedPage)
     }
 
     return await outputPdf.save()
@@ -997,47 +1096,19 @@ class PDFWorker implements PDFWorkerAPI {
     })
   }
 
-  async encryptPDF(
-    pdfData: Uint8Array,
-    _userPassword: string,
-    _ownerPassword?: string,
-    _permissions?: any
-  ): Promise<Uint8Array> {
-    throw new Error('Password-based PDF encryption is not supported by the current client-side PDF stack.')
-  }
-
-  async decryptPDF(pdfData: Uint8Array, password: string): Promise<Uint8Array> {
-    try {
-      const loadingTask = pdfjsLib.getDocument({
-        data: pdfData,
-        password
-      })
-
-      const pdfDocument = await loadingTask.promise
-      await pdfDocument.destroy()
-
-      throw new Error('Password validation succeeded, but true PDF decryption/export is not supported by the current client-side PDF stack.')
-    } catch (error) {
-      console.error('Error decrypting PDF:', error)
-      if (error instanceof Error) {
-        throw error
-      }
-      throw new Error('Failed to validate the password for this PDF.')
-    }
-  }
-
   async setMetadata(pdfData: Uint8Array, metadata: any): Promise<Uint8Array> {
-    const pdfDoc = await PDFDocument.load(pdfData)
+    const pdfDoc = await PDFDocument.load(pdfData, { updateMetadata: false })
 
-    if (metadata.title) pdfDoc.setTitle(metadata.title)
-    if (metadata.author) pdfDoc.setAuthor(metadata.author)
-    if (metadata.subject) pdfDoc.setSubject(metadata.subject)
-    if (metadata.keywords) pdfDoc.setKeywords([metadata.keywords])
-    if (metadata.creator) pdfDoc.setCreator(metadata.creator)
-    if (metadata.producer) pdfDoc.setProducer(metadata.producer)
-
-    pdfDoc.setCreationDate(new Date())
-    pdfDoc.setModificationDate(new Date())
+    if (typeof metadata.title === 'string') pdfDoc.setTitle(metadata.title)
+    if (typeof metadata.author === 'string') pdfDoc.setAuthor(metadata.author)
+    if (typeof metadata.subject === 'string') pdfDoc.setSubject(metadata.subject)
+    if (Array.isArray(metadata.keywords)) pdfDoc.setKeywords([metadata.keywords.join(', ')])
+    else if (typeof metadata.keywords === 'string') pdfDoc.setKeywords([metadata.keywords])
+    if (typeof metadata.creator === 'string') pdfDoc.setCreator(metadata.creator)
+    if (typeof metadata.producer === 'string') pdfDoc.setProducer(metadata.producer)
+    if (typeof metadata.language === 'string') pdfDoc.setLanguage(metadata.language)
+    if (metadata.creationDate instanceof Date) pdfDoc.setCreationDate(metadata.creationDate)
+    if (metadata.modificationDate instanceof Date) pdfDoc.setModificationDate(metadata.modificationDate)
 
     return await pdfDoc.save()
   }
@@ -1053,18 +1124,85 @@ class PDFWorker implements PDFWorkerAPI {
   }
 
   async removeAnnotations(pdfData: Uint8Array): Promise<Uint8Array> {
-    // Note: pdf-lib has limited annotation support
-    // This is a basic implementation
-    const pdfDoc = await PDFDocument.load(pdfData)
-    return await pdfDoc.save()
+    const pdf = await PDFDocument.load(pdfData, { updateMetadata: false })
+    let removed = 0
+    for (const page of pdf.getPages()) {
+      const annotations = page.node.Annots()
+      if (!annotations) continue
+      for (let index = annotations.size() - 1; index >= 0; index--) {
+        const annotation = annotations.lookupMaybe(index, PDFDict)
+        const subtype = annotation?.lookupMaybe(PDFName.of('Subtype'), PDFName)
+        if (!subtype || subtype === PDFName.of('Widget')) continue
+        annotations.remove(index)
+        removed++
+      }
+    }
+    if (!removed) throw new Error('No removable page annotations were found. Form fields are kept.')
+    return pdf.save({ updateFieldAppearances: false })
+  }
+
+  async findBlankPages(pdfData: Uint8Array): Promise<number[]> {
+    const pdf = await PDFDocument.load(pdfData, { updateMetadata: false })
+    const task = await this.getPdfJsDocument(pdfData)
+    const blankPages: number[] = []
+    try {
+      const doc = await task.promise
+      for (const pageIndex of pdf.getPageIndices()) {
+        if (pdf.getPage(pageIndex).node.Annots()?.size()) continue
+        const page = await doc.getPage(pageIndex + 1)
+        const { items } = await page.getTextContent()
+        if (items.some(item => 'str' in item && item.str.trim())) continue
+        const viewport = page.getViewport({ scale: 1 })
+        const canvas = new OffscreenCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height))
+        const canvasContext = canvas.getContext('2d')
+        if (!canvasContext) throw new Error('Could not render the page for blank-page detection.')
+        try {
+          await page.render({
+            canvas: null,
+            canvasContext: canvasContext as unknown as CanvasRenderingContext2D,
+            viewport
+          }).promise
+          const { data } = canvasContext.getImageData(0, 0, canvas.width, canvas.height)
+          let blank = true
+          for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3] && (data[i] < 254 || data[i + 1] < 254 || data[i + 2] < 254)) {
+              blank = false
+              break
+            }
+          }
+          if (blank) blankPages.push(pageIndex)
+        } finally {
+          canvas.width = canvas.height = 0
+          page.cleanup()
+        }
+      }
+      return blankPages
+    } finally {
+      await task.destroy()
+    }
+  }
+
+  async removePages(pdfData: Uint8Array, pageIndices: number[]): Promise<Uint8Array> {
+    const pdf = await PDFDocument.load(pdfData, { updateMetadata: false })
+    const indices = [...new Set(pageIndices)].sort((a, b) => b - a)
+    const count = pdf.getPageCount()
+    if (!indices.length || indices.length >= count || indices.some(index => !Number.isInteger(index) || index < 0 || index >= count)) {
+      throw new Error('Choose valid pages to remove and keep at least one page.')
+    }
+    for (const index of indices) pdf.removePage(index)
+    return pdf.save({ updateFieldAppearances: false })
   }
 
   async sanitizePDF(pdfData: Uint8Array, options: any = {}): Promise<Uint8Array> {
     const {
       removeMetadata = true,
-      removeJavaScript: _removeJavaScript = true,
-      removeEmbeddedFiles: _removeEmbeddedFiles = true
+      removeJavaScript = true,
+      removeEmbeddedFiles = true
     } = options
+
+    if (removeJavaScript || removeEmbeddedFiles) {
+      throw new Error('Removing PDF scripts and embedded files is not available.')
+    }
 
     const pdfDoc = await PDFDocument.load(pdfData)
 
@@ -1077,39 +1215,41 @@ class PDFWorker implements PDFWorkerAPI {
       pdfDoc.setProducer('')
     }
 
-    // Note: pdf-lib has limited support for JavaScript and embedded file removal
-    // These would need more advanced PDF manipulation
-
     return await pdfDoc.save()
   }
 
 
   async analyzeEncryption(pdfData: Uint8Array): Promise<any> {
+    const loadingTask = await this.getPdfJsDocument(pdfData)
     try {
       // Load with pdf.js to analyze encryption
-      const loadingTask = this.getPdfJsDocument(pdfData)
       const pdfDocument = await loadingTask.promise
       const permissions = await pdfDocument.getPermissions()
       await pdfDocument.destroy()
 
+      const isEncrypted = permissions !== null
+      const permissionFlags = new Set(permissions || [])
+
       return {
-        isEncrypted: false,
+        isEncrypted,
         isPasswordProtected: false,
-        canPrint: permissions ? permissions.length > 0 : true,
-        canCopy: permissions ? permissions.length > 0 : true,
-        canModify: permissions ? permissions.length > 0 : true
+        canPrint: !isEncrypted || permissionFlags.has(0x04),
+        canCopy: !isEncrypted || permissionFlags.has(0x10),
+        canModify: !isEncrypted || permissionFlags.has(0x08)
       }
     } catch (error: any) {
       if (error.name === 'PasswordException') {
         return {
           isEncrypted: true,
           isPasswordProtected: true,
-          canPrint: false,
-          canCopy: false,
-          canModify: false
+          canPrint: null,
+          canCopy: null,
+          canModify: null
         }
       }
-      return { isEncrypted: false }
+      throw new Error(`Failed to analyze PDF encryption: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      await loadingTask.destroy()
     }
   }
 
@@ -1126,59 +1266,58 @@ class PDFWorker implements PDFWorkerAPI {
     }
   }
 
-  async detectFormFields(pdfData: Uint8Array): Promise<any[]> {
-    try {
-      const pdfDoc = await PDFDocument.load(pdfData)
-      const form = pdfDoc.getForm()
-      const fields = form.getFields()
-
-      return fields.map(field => {
-        const type = field.constructor.name
-        const name = field.getName()
-        return { name, type, id: name }
-      })
-    } catch (error) {
-      console.error('Error detecting form fields:', error)
+  async detectFormFields(pdfData: Uint8Array): Promise<FillablePdfField[]> {
+    const pdfDoc = await PDFDocument.load(pdfData)
+    return pdfDoc.getForm().getFields().flatMap<FillablePdfField>(field => {
+      const name = field.getName()
+      const base = { name, id: name, required: field.isRequired(), readonly: field.isReadOnly() }
+      if (field instanceof PDFTextField) {
+        return [{
+          ...base, type: field.isMultiline() ? 'textarea' : 'text',
+          value: field.getText() ?? '', maxLength: field.getMaxLength()
+        }]
+      }
+      if (field instanceof PDFCheckBox) {
+        return [{ ...base, type: 'checkbox', value: String(field.isChecked()) }]
+      }
+      if ((field instanceof PDFDropdown || field instanceof PDFOptionList) && !field.isMultiselect()) {
+        return [{ ...base, type: 'select', value: field.getSelected()[0] ?? '', options: field.getOptions() }]
+      }
+      if (field instanceof PDFRadioGroup) {
+        return [{ ...base, type: 'radio', value: field.getSelected() ?? '', options: field.getOptions() }]
+      }
       return []
-    }
+    })
   }
 
   async fillForms(pdfData: Uint8Array, formData: Record<string, any>): Promise<Uint8Array> {
-    try {
-      const pdfDoc = await PDFDocument.load(pdfData)
-      const form = pdfDoc.getForm()
+    const edits = Object.entries(formData)
+    if (edits.length === 0) throw new Error('Change at least one form field before saving.')
 
-      Object.entries(formData).forEach(([fieldName, value]) => {
-        try {
-          const field = form.getField(fieldName)
-          if (field) {
-            if (typeof value === 'string') {
-              // Handle text fields
-              try {
-                const textField = form.getTextField(fieldName)
-                textField.setText(value)
-              } catch (e) {
-                // Might be a dropdown or other type
-              }
-            } else if (typeof value === 'boolean') {
-              // Handle checkboxes
-              try {
-                const checkBox = form.getCheckBox(fieldName)
-                if (value) checkBox.check()
-                else checkBox.uncheck()
-              } catch (e) { }
-            }
-          }
-        } catch (e) {
-          console.warn(`Could not fill field ${fieldName}`, e)
-        }
-      })
+    const pdfDoc = await PDFDocument.load(pdfData)
+    const form = pdfDoc.getForm()
+    for (const [name, value] of edits) {
+      const field = form.getFieldMaybe(name)
+      if (!field) throw new Error(`Form field "${name}" was not found.`)
+      if (field.isReadOnly()) throw new Error(`Form field "${name}" is read-only.`)
 
-      return await pdfDoc.save()
-    } catch (error) {
-      console.error('Error filling forms:', error)
-      throw error
+      if (field instanceof PDFTextField && typeof value === 'string') {
+        field.setText(value || undefined)
+      } else if (field instanceof PDFCheckBox && typeof value === 'boolean') {
+        if (value) field.check()
+        else field.uncheck()
+      } else if (typeof value === 'string' && (
+        field instanceof PDFRadioGroup ||
+        ((field instanceof PDFDropdown || field instanceof PDFOptionList) && !field.isMultiselect())
+      )) {
+        if (value === '') field.clear()
+        else if (field.getOptions().includes(value)) field.select(value)
+        else throw new Error(`Choose a valid option for form field "${name}".`)
+      } else {
+        throw new Error(`Unsupported value or field type for form field "${name}".`)
+      }
     }
+    return await pdfDoc.save()
   }
 
   async convertToGrayscale(pdfData: Uint8Array): Promise<Uint8Array> {
@@ -1265,60 +1404,72 @@ class PDFWorker implements PDFWorkerAPI {
     }
   }
 
-  async convertPDFPageToImage(pdfData: Uint8Array, pageIndex: number, format: 'png' | 'jpeg' | 'webp' = 'png'): Promise<Uint8Array> {
-    // Reuse existing renderPageAsImage but return Uint8Array instead of ImageData
-    // We'll use a temporary canvas for this
-    const imageData = await this.renderPageAsImage(pdfData, pageIndex, { scale: 2.0 })
+  async convertPDFPageToImage(
+    pdfData: Uint8Array,
+    pageIndex: number,
+    format: 'png' | 'jpeg' | 'webp' = 'png',
+    options: { dpi?: number; quality?: number } = {}
+  ): Promise<Uint8Array> {
+    const dpi = options.dpi ?? 144
+    if (!Number.isFinite(dpi) || dpi <= 0) throw new Error('DPI must be greater than zero.')
+    if (!['png', 'jpeg', 'webp'].includes(format)) throw new Error(`Unsupported image format: ${format}`)
+    const imageData = await this.renderPageAsImage(pdfData, pageIndex, { scale: dpi / 72 })
+
+    if (format === 'jpeg') {
+      const pixels = imageData.data
+      for (let index = 0; index < pixels.length; index += 4) {
+        const alpha = pixels[index + 3] / 255
+        pixels[index] = pixels[index] * alpha + 255 * (1 - alpha)
+        pixels[index + 1] = pixels[index + 1] * alpha + 255 * (1 - alpha)
+        pixels[index + 2] = pixels[index + 2] * alpha + 255 * (1 - alpha)
+        pixels[index + 3] = 255
+      }
+    }
 
     const canvas = new OffscreenCanvas(imageData.width, imageData.height)
-    const ctx = canvas.getContext('2d')!
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Failed to create an image conversion canvas.')
     ctx.putImageData(imageData, 0, 0)
 
-    const blob = await canvas.convertToBlob({ type: `image/${format}` })
+    const quality = Math.max(0, Math.min(1, (options.quality ?? 90) / 100))
+    const blob = await canvas.convertToBlob({
+      type: `image/${format}`,
+      ...(format === 'png' ? {} : { quality })
+    })
+    if (blob.type !== `image/${format}`) {
+      throw new Error(`This browser cannot export ${format.toUpperCase()} images.`)
+    }
     return new Uint8Array(await blob.arrayBuffer())
   }
 
   async addInvisibleText(pdfData: Uint8Array, pagesOcrData: any[], scale: number): Promise<Uint8Array> {
+    const pdfDoc = await PDFDocument.load(pdfData)
+    const font = await pdfDoc.embedFont(StandardFonts.Helvetica)
+    const loadingTask = await this.getPdfJsDocument(pdfData)
     try {
-      const pdfDoc = await PDFDocument.load(pdfData)
-      const pages = pdfDoc.getPages()
-      const font = await pdfDoc.embedFont(StandardFonts.Helvetica)
-
-      for (let i = 0; i < pages.length; i++) {
-        const page = pages[i]
-        const ocrData = pagesOcrData[i]
-
-        if (!ocrData || !ocrData.words) continue
-
-        const { height } = page.getSize()
-
-        for (const word of ocrData.words) {
-          if (!word.bbox) continue
-
-          // Convert bbox from image coords to PDF coords
-          // bbox: { x0, y0, x1, y1 }
-          const x = word.bbox.x0 / scale
-          const width = (word.bbox.x1 - word.bbox.x0) / scale
-          const wordHeight = (word.bbox.y1 - word.bbox.y0) / scale
-
-          // PDF y is from bottom, OCR y is from top
-          const y = height - (word.bbox.y1 / scale)
-
-          page.drawText(word.text, {
-            x,
-            y,
-            size: wordHeight,
-            font,
-            opacity: 0, // Invisible
-            color: rgb(0, 0, 0)
-          })
+      const source = await loadingTask.promise
+      for (const [index, page] of pdfDoc.getPages().entries()) {
+        const words = pagesOcrData[index]?.words
+        if (!words?.length) continue
+        const viewport = (await source.getPage(index + 1)).getViewport({ scale })
+        for (const word of words) {
+          const { bbox, text } = word
+          if (!bbox || !text?.trim()) continue
+          const [x, y] = viewport.convertToPdfPoint(bbox.x0, bbox.y1)
+          const [topX, topY] = viewport.convertToPdfPoint(bbox.x0, bbox.y0)
+          const size = Math.hypot(x - topX, y - topY)
+          if (!size || !Number.isFinite(size)) continue
+          try {
+            font.encodeText(text)
+          } catch {
+            throw new Error(`Page ${index + 1} contains characters unsupported by PDF text export. Use OCR Text Recognition to export the recognized text.`)
+          }
+          page.drawText(text, { x, y, size, font, rotate: degrees(viewport.rotation), opacity: 0 })
         }
       }
-
       return await pdfDoc.save()
-    } catch (error) {
-      console.error('Error adding invisible text:', error)
-      throw error
+    } finally {
+      await loadingTask.destroy()
     }
   }
 

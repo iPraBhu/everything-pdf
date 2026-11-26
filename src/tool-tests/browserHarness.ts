@@ -1,6 +1,11 @@
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib'
+import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFString, StandardFonts, degrees, rgb } from 'pdf-lib'
+import { getDocument, PasswordResponses, PermissionFlag } from 'pdfjs-dist'
 import { buildPdfFromInputs, type ConvertToPdfInputFile, type ConvertToPdfOptions } from '../lib/convertToPdf'
 import { extractPageText, getPDFInfo, loadPDFDocument, searchPageText } from '../lib/pdf'
+import { processPdfSecurity } from '../lib/pdfSecurity'
+import { buildPageNumberWorkerOptions, type PageNumberConfig } from '../lib/pageNumbers'
+import { splitPdfByMaxSize } from '../lib/splitBySize'
+import { cropAreaToPdfBox, findContentBounds, getPresetCropArea } from '../lib/cropDetection'
 import { workerManager } from '../lib/workerManager'
 
 declare global {
@@ -81,6 +86,15 @@ function assert(condition: unknown, message: string): asserts condition {
   }
 }
 
+async function assertRejects(operation: Promise<unknown>, message: string) {
+  try {
+    await operation
+  } catch {
+    return
+  }
+  throw new Error(message)
+}
+
 function normalizeText(text: string) {
   return text.replace(/\s+/g, ' ').trim().toUpperCase()
 }
@@ -132,10 +146,20 @@ async function createFormPdf() {
   page.drawText('Agree Terms', { x: 50, y: 650, size: 12, font })
 
   const textField = form.createTextField('FullName')
+  textField.setText('Original Name')
   textField.addToPage(page, { x: 140, y: 690, width: 220, height: 24 })
 
   const checkbox = form.createCheckBox('AgreeTerms')
   checkbox.addToPage(page, { x: 140, y: 646, width: 16, height: 16 })
+
+  const dropdown = form.createDropdown('PreferredColor')
+  dropdown.setOptions(['Red', 'Blue'])
+  dropdown.select('Red')
+  dropdown.addToPage(page, { x: 140, y: 605, width: 100, height: 24 })
+
+  const radio = form.createRadioGroup('Delivery')
+  radio.addOptionToPage('Pickup', page, { x: 140, y: 570, width: 16, height: 16 })
+  radio.addOptionToPage('Mail', page, { x: 170, y: 570, width: 16, height: 16 })
 
   return pdfDoc.save()
 }
@@ -370,6 +394,18 @@ export async function runAllToolTests(): Promise<ToolTestSummary> {
       assert(normalizeText(secondTexts[0]).includes('CHARLIE PAGE THREE'), 'Split output lost the final page.')
       return 'Split a 3-page PDF at page 2.'
     }),
+    () => runTest('split-by-size', 'Split PDF by maximum size', async () => {
+      const pageSizes = await Promise.all([0, 1, 2].map(async (pageIndex) => {
+        const page = await workerManager.extractPages(fixtures.basePdf, [pageIndex])
+        return page.byteLength
+      }))
+      const maxBytes = Math.max(...pageSizes)
+      const parts = await splitPdfByMaxSize(fixtures.basePdf, 3, maxBytes)
+
+      assert(parts.every((part) => part.data.byteLength <= maxBytes), 'A size-limited output exceeded the selected maximum.')
+      assert(parts.reduce((count, part) => count + part.endPage - part.startPage + 1, 0) === 3, 'Size-limited outputs did not preserve every input page.')
+      return `Produced ${parts.length} output file(s), each at or below ${maxBytes} bytes.`
+    }),
     () => runTest('smart-split', 'Smart Split', async () => {
       const result = await workerManager.submitJob({
         type: 'split',
@@ -415,7 +451,11 @@ export async function runAllToolTests(): Promise<ToolTestSummary> {
       const pdfDoc = await PDFDocument.load(result)
 
       assert(pdfDoc.getPage(0).getRotation().angle === 90, 'Expected page 1 rotation to be 90 degrees.')
-      return 'Applied a 90 degree rotation to page 1.'
+      const again = await workerManager.rotatePages(result, [{ pageIndex: 0, degrees: 90 }, { pageIndex: 1, degrees: -90 }])
+      const rotated = await PDFDocument.load(again)
+      assert(rotated.getPage(0).getRotation().angle === 180, 'A second quarter turn should build on the existing rotation.')
+      assert(rotated.getPage(1).getRotation().angle === 270, 'Counterclockwise rotation should normalize to 270 degrees.')
+      return 'Applied relative clockwise and counterclockwise turns to existing rotations.'
     }),
     () => runTest('crop', 'Crop Pages', async () => {
       const result = await workerManager.submitJob({
@@ -430,53 +470,236 @@ export async function runAllToolTests(): Promise<ToolTestSummary> {
       assert(Math.round(cropBox.height) === 400, 'Crop height did not match the requested size.')
       return 'Set a custom crop box on page 1.'
     }),
-    () => runTest('page-numbers', 'Page Numbers', async () => {
-      const result = await workerManager.addPageNumbers(fixtures.basePdf, {
-        format: 'PAGE {page} OF {total}',
-        position: 'bottom-center'
-      })
-      const matches = await findMatches(result, 'PAGE 1 OF 3')
+    () => runTest('crop-rotated', 'Crop a rotated page with an existing crop box', async () => {
+      const source = await PDFDocument.create()
+      const page = source.addPage([400, 500])
+      page.setCropBox(40, 60, 200, 300)
+      page.setRotation(degrees(90))
+      const data = await source.save()
+      const input = await loadPDFDocument(data)
+      try {
+        const viewport = (await input.getPage(1)).getViewport({ scale: 1 })
+        const cropBox = cropAreaToPdfBox(viewport, { x: 10, y: 25, width: 40, height: 50 })
+        const output = await workerManager.submitJob({ type: 'crop', file: data, cropBoxes: [{ pageIndex: 0, ...cropBox }] })
+        const result = (await PDFDocument.load(output)).getPage(0)
+        const { x, y, width, height } = result.getCropBox()
+        assert(x === 90 && y === 90 && width === 100 && height === 120, 'Crop did not preserve the visual selection on the rotated page.')
+        assert(result.getRotation().angle === 90, 'Crop changed the page rotation.')
+      } finally {
+        await input.destroy()
+      }
+      return 'Cropped the selected visual rectangle on a rotated page with an offset crop box.'
+    }),
+    () => runTest('crop-presets', 'Crop paper sizes and aspect ratios', async () => {
+      const source = await PDFDocument.create()
+      source.addPage([1100, 800])
+      source.addPage([300, 500])
+      const data = await source.save()
+      const input = await loadPDFDocument(data)
+      try {
+        const landscape = (await input.getPage(1)).getViewport({ scale: 1 })
+        const portrait = (await input.getPage(2)).getViewport({ scale: 1 })
+        const a4 = getPresetCropArea(landscape, 'a4')
+        const square = getPresetCropArea(portrait, 'square')
+        const golden = getPresetCropArea(portrait, 'golden')
+        assert(a4 && square && golden, 'Expected all three presets to fit the test pages.')
+        assert(getPresetCropArea(portrait, 'letter') === null, 'Letter should not fit on the smaller page.')
+        const result = await workerManager.submitJob({ type: 'crop', file: data, cropBoxes: [
+          { pageIndex: 0, ...cropAreaToPdfBox(landscape, a4) },
+          { pageIndex: 1, ...cropAreaToPdfBox(portrait, square) }
+        ] })
+        const [paper, ratio] = (await PDFDocument.load(result)).getPages().map(page => page.getCropBox())
+        assert(Math.abs(paper.width * 25.4 / 72 - 297) < 0.001 && Math.abs(paper.height * 25.4 / 72 - 210) < 0.001,
+          'Expected a landscape A4 crop at the stated dimensions.')
+        assert(Math.abs(paper.x - (1100 - paper.width) / 2) < 0.001 && Math.abs(paper.y - (800 - paper.height) / 2) < 0.001,
+          'Expected the A4 crop to be centered.')
+        assert(ratio.width === 300 && ratio.height === 300 && ratio.y === 100, 'Expected the largest centered square.')
+        const goldenBox = cropAreaToPdfBox(portrait, golden)
+        assert(Math.abs(goldenBox.height / goldenBox.width - 1.618034) < 0.00001, 'Expected the golden ratio in physical units.')
+      } finally {
+        await input.destroy()
+      }
+      return 'Exported exact landscape A4 and square crops, checked golden ratio, and rejected an oversized preset.'
+    }),
+    () => runTest('crop-auto-detection', 'Crop whitespace detection', async () => {
+      const image = new ImageData(100, 80)
+      for (let index = 0; index < image.data.length; index += 4) {
+        image.data[index] = 255
+        image.data[index + 1] = 255
+        image.data[index + 2] = 255
+        image.data[index + 3] = 255
+      }
+      for (let y = 10; y < 50; y += 1) {
+        for (let x = 20; x < 70; x += 1) {
+          const offset = (y * image.width + x) * 4
+          image.data[offset] = 0
+          image.data[offset + 1] = 0
+          image.data[offset + 2] = 0
+        }
+      }
 
-      assert(matches.includes(1), 'Page numbering text was not searchable on page 1.')
-      return 'Added searchable page-number text to the output PDF.'
+      const bounds = findContentBounds(image)
+      assert(bounds.x === 20 && bounds.y === 12.5, 'Detected content origin did not match the rendered content bounds.')
+      assert(bounds.width === 50 && bounds.height === 50, 'Detected crop dimensions did not match the rendered content bounds.')
+      return 'Detected the visible content bounds from a rendered page image.'
+    }),
+    () => runTest('page-numbers', 'Page Numbers', async () => {
+      const config: PageNumberConfig = {
+        format: { style: 'roman-upper', pattern: 'Page {n} of {total}', startNumber: 1, prefix: 'Part ', suffix: ' end' },
+        position: { location: 'header', alignment: 'left', marginX: 20, marginY: 20 },
+        styling: { fontSize: 14, fontFamily: 'Times New Roman', color: '#336699', bold: true, italic: true, underline: true },
+        pageRange: { type: 'range', startPage: 2, endPage: 2 },
+        advanced: { duplicateHandling: 'replace', numberingStyle: 'continuous', showOnBlankPages: true }
+      }
+      const options = buildPageNumberWorkerOptions(config, 3)
+      const result = await workerManager.addPageNumbers(fixtures.basePdf, options)
+      const matches = await findMatches(result, 'Part I end')
+
+      const customConfig: PageNumberConfig = {
+        ...config,
+        format: { style: 'custom', pattern: 'Sheet {n} / {total}', startNumber: 1, prefix: '', suffix: '' },
+        pageRange: { type: 'range', startPage: 1, endPage: 1 }
+      }
+      const customResult = await workerManager.addPageNumbers(
+        fixtures.basePdf,
+        buildPageNumberWorkerOptions(customConfig, 3)
+      )
+      const customMatches = await findMatches(customResult, 'Sheet 1 / 3')
+
+      assert(options.position === 'top-left', 'Header location or left alignment was not applied.')
+      assert(options.marginX === 15 && options.marginY === 15, 'Pixel margins were not converted to PDF points.')
+      assert(matches.length === 1 && matches[0] === 2, 'Roman page numbering was not restricted to selected page 2.')
+      assert(customMatches.length === 1 && customMatches[0] === 1, 'Custom page-number patterns were not applied to the selected page.')
+      return 'Applied Roman and custom page numbering to their selected pages with the requested position.'
     }),
     () => runTest('headers-footers', 'Headers & Footers', async () => {
+      const source = await PDFDocument.load(fixtures.basePdf)
+      source.setAuthor('Sample Author')
       const result = await workerManager.submitJob({
         type: 'headers-footers',
-        file: fixtures.basePdf,
+        file: await source.save(),
         options: {
-          header: { left: 'HEADER TEXT', center: '', right: '' },
-          footer: { left: '', center: '', right: 'FOOTER TEXT' }
+          pageIndices: [1],
+          header: { left: 'HEADER TEXT {author}' },
+          footer: { right: 'FOOTER TEXT {pageNumber}/{totalPages}' },
+          fontFamily: 'Courier', bold: true
         }
       })
-      const headerMatches = await findMatches(result, 'HEADER TEXT')
-      const footerMatches = await findMatches(result, 'FOOTER TEXT')
+      const headerMatches = await findMatches(result, 'HEADER TEXT SAMPLE AUTHOR')
+      const footerMatches = await findMatches(result, 'FOOTER TEXT 2/3')
 
-      assert(headerMatches.length > 0, 'Header text was not found in the result PDF.')
-      assert(footerMatches.length > 0, 'Footer text was not found in the result PDF.')
-      return 'Stamped searchable header and footer text.'
+      assert(headerMatches.length === 1 && headerMatches[0] === 2, 'Expected header metadata on the selected page.')
+      assert(footerMatches.length === 1 && footerMatches[0] === 2, 'Expected the current and total page numbers on the selected page.')
+      return 'Stamped styled header metadata and footer numbering on page 2.'
     }),
     () => runTest('watermark', 'Watermark', async () => {
       const result = await workerManager.addWatermark(fixtures.basePdf, 'CONFIDENTIAL', {
-        pageIndices: [0, 1, 2],
-        rotation: 45
+        pageRange: 'even',
+        fontSize: 24,
+        opacity: 1,
+        rotation: 0,
+        position: { preset: 'top-right', x: 95, y: 5 }
       })
       const matches = await findMatches(result, 'CONFIDENTIAL')
+      const output = await PDFDocument.load(result)
 
-      assert(matches.length > 0, 'Watermark text was not searchable in the output PDF.')
-      return 'Applied a text watermark across all pages.'
+      assert(matches.length === 1 && matches[0] === 2, `Watermark page range did not select only even page 2. Found pages: ${matches.join(', ')}.`)
+      assert(output.getPageCount() === 3, 'Watermarking changed the source page count.')
+      return 'Applied a styled watermark to the selected even page and preserved the page count.'
     }),
     () => runTest('nup', 'N-Up Layout', async () => {
       const result = await workerManager.nUpLayout([fixtures.basePdf], {
         cols: 2,
         rows: 2,
-        spacing: 10,
-        margin: 20
+        paperSize: 'A4',
+        orientation: 'portrait',
+        pageOrder: 'vertical',
+        startPosition: 'top-right',
+        units: 'mm',
+        margin: 10,
+        gutterH: 5,
+        gutterV: 8
       })
       const pdfDoc = await PDFDocument.load(result)
+      const sheet = pdfDoc.getPages()[0].getSize()
 
       assert(pdfDoc.getPageCount() === 1, 'A 2x2 N-up layout should fit the 3 input pages onto 1 sheet.')
-      return 'Composed 3 source pages onto a single N-up sheet.'
+      assert(Math.abs(sheet.width - 595.28) < 1 && Math.abs(sheet.height - 841.89) < 1, 'The requested A4 portrait paper size was not applied.')
+      const doc = await loadPDFDocument(result)
+      try {
+        const { items } = await (await doc.getPage(1)).getTextContent()
+        const positions = ['ALPHA', 'BRAVO', 'CHARLIE'].map(label => {
+          const item = items.find(item => 'str' in item && normalizeText(item.str).startsWith(label))
+          assert(item && 'transform' in item, `Missing ${label} on the N-Up sheet.`)
+          return item.transform.slice(4)
+        })
+        const [[alphaX, alphaY], [bravoX, bravoY], [charlieX, charlieY]] = positions
+        assert(alphaX > sheet.width / 2 && bravoX > sheet.width / 2 && charlieX < sheet.width / 2 &&
+          alphaY > sheet.height / 2 && bravoY < sheet.height / 2 && charlieY > sheet.height / 2,
+        'Expected pages in the top-right, bottom-right, and top-left cells.')
+      } finally {
+        await doc.destroy()
+      }
+      return 'Placed 3 pages down columns starting from the top right of one A4 sheet.'
+    }),
+    () => runTest('nup-fill', 'N-Up Fill Proportions and Clipping', async () => {
+      const source = await PDFDocument.create()
+      const page = source.addPage([100, 200])
+      page.drawRectangle({ x: 0, y: 0, width: 100, height: 200, color: rgb(0, 1, 0) })
+      page.drawRectangle({ x: 40, y: 90, width: 20, height: 20, color: rgb(1, 0, 0) })
+      const result = await workerManager.nUpLayout([await source.save()], {
+        rows: 1, cols: 1, paperSize: 'Custom', customWidth: 240 * 25.4 / 72,
+        customHeight: 140 * 25.4 / 72, orientation: 'landscape', margin: 20,
+        scaling: 'fill', centerPages: true
+      })
+      const image = await workerManager.renderPageAsImage(result, 0, { scale: 1 })
+      let minX = image.width, minY = image.height, maxX = -1, maxY = -1
+      for (let y = 0; y < image.height; y++) {
+        for (let x = 0; x < image.width; x++) {
+          const offset = (y * image.width + x) * 4
+          if (image.data[offset] > 200 && image.data[offset + 1] < 50) {
+            minX = Math.min(minX, x); maxX = Math.max(maxX, x)
+            minY = Math.min(minY, y); maxY = Math.max(maxY, y)
+          }
+        }
+      }
+      assert(maxX - minX >= 38 && Math.abs((maxX - minX) - (maxY - minY)) <= 1, 'Fill distorted a square instead of preserving proportions.')
+      const marginPixel = (5 * image.width + 120) * 4
+      assert(image.data[marginPixel] > 240 && image.data[marginPixel + 1] > 240, 'Fill overflow painted outside its cell.')
+      return 'Preserved square proportions and clipped overflowing content to the layout cell.'
+    }),
+    () => runTest('nup-booklet', 'N-Up Booklet Imposition', async () => {
+      const result = await workerManager.nUpLayout([fixtures.basePdf], {
+        rows: 1,
+        cols: 2,
+        paperSize: 'A4',
+        units: 'mm',
+        margin: 10,
+        gutterH: 5,
+        gutterV: 5,
+        orientation: 'landscape',
+        pageOrder: 'reverse-vertical',
+        startPosition: 'bottom-right',
+        fillOrder: 'column-first',
+        booklet: true
+      })
+      const pageTexts = await extractAllPageText(result)
+
+      assert(pageTexts.length === 2, 'A three-page booklet should pad to four pages and produce two PDF sides.')
+      assert(normalizeText(pageTexts[0]).includes('ALPHA PAGE ONE'), 'The booklet cover side did not place the first page.')
+      assert(normalizeText(pageTexts[1]).includes('BRAVO PAGE TWO'), 'The booklet inside side did not place the second page.')
+      assert(normalizeText(pageTexts[1]).includes('CHARLIE PAGE THREE'), 'The booklet inside side did not place the third page.')
+      const doc = await loadPDFDocument(result)
+      try {
+        const cover = await doc.getPage(1)
+        const { items } = await cover.getTextContent()
+        const firstPageText = items.find(item => 'str' in item && normalizeText(item.str).includes('ALPHA'))
+        assert(firstPageText && 'transform' in firstPageText && firstPageText.transform[4] > cover.getViewport({ scale: 1 }).width / 2,
+          'Booklet must put the front cover on the right regardless of the regular layout settings.')
+      } finally {
+        await doc.destroy()
+      }
+      return 'Imposed pages into front and inside booklet sides with blank padding.'
     }),
     () => runTest('interleave', 'Interleave', async () => {
       const result = await workerManager.interleavePages([fixtures.mergePdfA, fixtures.mergePdfB], { mode: 'zip' })
@@ -485,7 +708,16 @@ export async function runAllToolTests(): Promise<ToolTestSummary> {
       assert(normalizeText(texts[0]).includes('MERGE ALPHA ONE'), 'Interleave page 1 is incorrect.')
       assert(normalizeText(texts[1]).includes('MERGE BRAVO ONE'), 'Interleave page 2 is incorrect.')
       assert(normalizeText(texts[2]).includes('MERGE ALPHA TWO'), 'Interleave page 3 is incorrect.')
-      return 'Alternated pages between two PDFs in zip mode.'
+      const blankPdf = await PDFDocument.create()
+      blankPdf.addPage([612, 792])
+      const withBlankPage = await workerManager.interleavePages(
+        [fixtures.basePdf, await blankPdf.save()],
+        { mode: 'zip', skipBlankPages: true }
+      )
+      const output = await PDFDocument.load(withBlankPage)
+
+      assert(output.getPageCount() === 3, 'Blank-page skipping did not remove the rendered blank page.')
+      return 'Alternated pages and removed a visually blank page when requested.'
     }),
     () => runTest('posterize', 'Posterize', async () => {
       const result = await workerManager.posterize(fixtures.posterPdf, {
@@ -502,6 +734,24 @@ export async function runAllToolTests(): Promise<ToolTestSummary> {
       assert(pdfDoc.getPageCount() > 1, 'Posterize should have produced multiple output tiles.')
       return 'Split a large-format source page into poster tiles.'
     }),
+    () => runTest('posterize-placement', 'Poster tiles preserve artwork and margins', async () => {
+      const source = await PDFDocument.create()
+      const page = source.addPage([150, 150])
+      page.drawRectangle({ x: 0, y: 90, width: 60, height: 60, color: rgb(1, 0, 0) })
+      page.drawRectangle({ x: 90, y: 0, width: 60, height: 60, color: rgb(0, 0, 1) })
+      const output = await workerManager.posterize(await source.save(), {
+        scaleMode: 'custom', customScale: 1, tileSize: { width: 100, height: 100 }, margin: 10,
+        overlap: 10, addCutLines: false, addLabels: false
+      })
+      assert(await workerManager.getPageCount(output) === 4, 'Expected four printable tiles.')
+      const first = await workerManager.renderPageAsImage(output, 0, { scale: 1 })
+      const last = await workerManager.renderPageAsImage(output, 3, { scale: 1 })
+      const sample = (image: ImageData, x: number, y: number) => image.data.slice((y * image.width + x) * 4, (y * image.width + x) * 4 + 3)
+      assert(sample(first, 25, 25).join(',') === '255,0,0', 'The first tile should show the top-left artwork.')
+      assert(sample(last, 60, 60).join(',') === '0,0,255', 'The last tile should show the bottom-right artwork.')
+      assert(sample(last, 95, 60).join(',') === '255,255,255', 'Artwork must not bleed beyond the printable area.')
+      return 'Verified top-first tiling, overlap, and printable margins on rendered output.'
+    }),
     () => runTest('convert-to-pdf', 'Convert to PDF', async () => {
       const result = await buildPdfFromInputs(convertInputs, convertOptions)
       const pdfDoc = await PDFDocument.load(result)
@@ -511,11 +761,12 @@ export async function runAllToolTests(): Promise<ToolTestSummary> {
       return 'Built a PDF from a text file and a PNG image.'
     }),
     () => runTest('convert-from-pdf', 'Convert from PDF', async () => {
-      const result = await workerManager.convertPDFPageToImage(fixtures.basePdf, 0, 'png')
+      const result = await workerManager.convertPDFPageToImage(fixtures.basePdf, 0, 'jpeg', { dpi: 72, quality: 40 })
       const image = await getImageDimensions(result)
 
-      assert(image.width > 0 && image.height > 0, 'Converted page image dimensions were invalid.')
-      return `Rendered page 1 to PNG (${image.width}x${image.height}).`
+      assert(image.width === 612 && image.height === 792, 'The selected 72 DPI output resolution was not applied.')
+      assert(result[0] === 0xff && result[1] === 0xd8, 'The selected JPEG format was not applied.')
+      return `Rendered page 1 to JPEG at 72 DPI (${image.width}x${image.height}).`
     }),
     () => runTest('grayscale', 'Grayscale', async () => {
       const result = await workerManager.submitJob({
@@ -533,35 +784,72 @@ export async function runAllToolTests(): Promise<ToolTestSummary> {
     }),
     () => runTest('fill-forms', 'Fill Forms', async () => {
       const fields = await workerManager.detectFormFields(fixtures.formPdf)
-      assert(fields.some((field) => field.name === 'FullName'), 'Text form field was not detected.')
-      assert(fields.some((field) => field.name === 'AgreeTerms'), 'Checkbox field was not detected.')
+      assert(fields.some(field => field.name === 'FullName' && field.type === 'text' && field.value === 'Original Name'),
+        'Text field type or existing value was not detected.')
+      assert(fields.some(field => field.name === 'AgreeTerms' && field.type === 'checkbox' && field.value === 'false'),
+        'Checkbox type or existing value was not detected.')
+      assert(fields.some(field => field.name === 'PreferredColor' && field.type === 'select' && field.value === 'Red' && field.options.includes('Blue')),
+        'Dropdown type, options, or existing value was not detected.')
+      assert(fields.some(field => field.name === 'Delivery' && field.type === 'radio' && field.options.includes('Mail')),
+        'Radio group type or options were not detected.')
 
       const result = await workerManager.fillForms(fixtures.formPdf, {
-        FullName: 'Alice Example',
-        AgreeTerms: true
+        FullName: '',
+        AgreeTerms: true,
+        PreferredColor: 'Blue',
+        Delivery: 'Mail'
       })
       const pdfDoc = await PDFDocument.load(result)
       const form = pdfDoc.getForm()
 
-      assert(form.getTextField('FullName').getText() === 'Alice Example', 'Text field value was not saved.')
+      assert(!form.getTextField('FullName').getText(), 'Text field was not cleared.')
       assert(form.getCheckBox('AgreeTerms').isChecked(), 'Checkbox value was not saved.')
-      return 'Detected and filled text and checkbox form fields.'
+      assert(form.getDropdown('PreferredColor').getSelected()[0] === 'Blue', 'Dropdown value was not saved.')
+      assert(form.getRadioGroup('Delivery').getSelected() === 'Mail', 'Radio selection was not saved.')
+
+      let rejected = false
+      try {
+        await workerManager.fillForms(fixtures.formPdf, { PreferredColor: 'Invalid option' })
+      } catch {
+        rejected = true
+      }
+      assert(rejected, 'An invalid dropdown value returned a successful PDF.')
+      return 'Detected stable field types and options, saved changes, and rejected an invalid selection.'
     }),
     () => runTest('metadata', 'Metadata', async () => {
+      const original = await PDFDocument.load(fixtures.basePdf, { updateMetadata: false })
+      const creation = new Date('2018-04-05T06:07:08Z')
+      const modification = new Date('2020-01-02T03:04:05Z')
+      original.setCreationDate(creation)
+      original.setModificationDate(modification)
+      original.setAuthor('Old Author')
+      original.setKeywords(['Old keywords'])
       const result = await workerManager.submitJob({
         type: 'metadata',
-        file: fixtures.basePdf,
+        file: await original.save(),
         options: {
           metadata: {
             title: 'Updated Metadata Title',
-            author: 'Tool Harness'
+            author: '',
+            keywords: [],
+            language: 'fr-FR'
           }
         }
       })
-      const pdfDoc = await PDFDocument.load(result)
+      const pdfDoc = await PDFDocument.load(result, { updateMetadata: false })
+      const inspected = await loadPDFDocument(result)
+      try {
+        const { info } = await inspected.getMetadata()
+        assert((info as { Language?: string }).Language === 'fr-FR', 'Document language did not persist.')
+      } finally {
+        await inspected.destroy()
+      }
 
       assert(pdfDoc.getTitle() === 'Updated Metadata Title', 'Metadata title update did not persist.')
-      return 'Updated document metadata through the same job route used by the editor.'
+      assert(!pdfDoc.getAuthor() && !pdfDoc.getKeywords(), 'Blank edits did not clear the original metadata.')
+      assert(pdfDoc.getCreationDate()?.getTime() === creation.getTime(), 'Metadata export changed the creation date.')
+      assert(pdfDoc.getModificationDate()?.getTime() === modification.getTime(), 'Metadata export changed the modification date.')
+      return 'Updated title and language, cleared values, and preserved original dates.'
     }),
     () => runTest('compress', 'Compress PDF', async () => {
       const result = await workerManager.submitJob({
@@ -583,20 +871,40 @@ export async function runAllToolTests(): Promise<ToolTestSummary> {
     }),
     () => runTest('ocr', 'OCR Text Recognition', async () => {
       const imageData = await workerManager.renderPageAsImage(fixtures.scannedPdf, 0, { scale: 2 })
-      const ocrResult = await workerManager.performOCR(imageData, { language: 'eng' })
+      const ocrResult = await workerManager.performOCR(imageData, { language: 'eng', pageSegMode: '6' as any })
       const text = normalizeText(ocrResult.text)
 
       assert(text.includes('OCR') || text.includes('SAMPLE'), 'OCR output did not contain the expected words.')
+      assert(ocrResult.words.some(word => word.bbox && word.bbox.x1 > word.bbox.x0), 'OCR should return located words.')
       return `OCR extracted "${ocrResult.text.trim()}".`
     }),
     () => runTest('searchable-pdf', 'Searchable PDF', async () => {
-      const result = await workerManager.createSearchablePDF(fixtures.scannedPdf, {
-        ocrLanguage: ['eng']
-      })
+      const imageData = await workerManager.renderPageAsImage(fixtures.scannedPdf, 0, { scale: 2 })
+      const ocrResult = await workerManager.performOCR(imageData, { language: 'eng' })
+      const result = await workerManager.addInvisibleText(fixtures.scannedPdf, [ocrResult], 2)
       const matches = await findMatches(result, 'OCR')
 
       assert(matches.length > 0, 'Searchable PDF output did not expose OCR text to search.')
       return 'Added an invisible searchable text layer to a scanned PDF.'
+    }),
+    () => runTest('searchable-rotated', 'Searchable PDF position on a rotated page', async () => {
+      const source = await PDFDocument.create()
+      const page = source.addPage([400, 500])
+      page.setCropBox(40, 60, 200, 300)
+      page.setRotation(degrees(90))
+      const output = await workerManager.addInvisibleText(await source.save(), [{ words: [
+        { text: 'ROTATED OCR', bbox: { x0: 40, y0: 80, x1: 160, y1: 100 } }
+      ] }], 2)
+      const pdf = await loadPDFDocument(output)
+      try {
+        const { items } = await (await pdf.getPage(1)).getTextContent()
+        const word = items.find(item => 'str' in item && item.str === 'ROTATED OCR')
+        assert(word && 'transform' in word && word.transform[4] === 90 && word.transform[5] === 80,
+          'Expected the invisible text baseline to honor the crop offset and page rotation.')
+      } finally {
+        await pdf.destroy()
+      }
+      return 'Positioned invisible text in the OCR rectangle on a rotated, cropped page.'
     }),
     () => runTest('text-extraction', 'Text Extraction', async () => {
       const imageData = await workerManager.renderPageAsImage(fixtures.scannedPdf, 0, { scale: 2 })
@@ -607,6 +915,131 @@ export async function runAllToolTests(): Promise<ToolTestSummary> {
       assert(wordCount > 0, 'Text extraction did not return any words.')
       assert(normalizeText(cleaned).includes('OCR') || normalizeText(cleaned).includes('SAMPLE'), 'Extracted text did not contain the expected content.')
       return `Extracted ${wordCount} words from a scanned PDF page.`
+    }),
+    () => runTest('blank-cleanup', 'Review and remove blank pages', async () => {
+      const source = await PDFDocument.create()
+      source.addPage([120, 140]).drawText('Keep this page', { x: 8, y: 45 })
+      source.addPage([140, 140])
+      const formPage = source.addPage([160, 140])
+      source.getForm().createTextField('answer').addToPage(formPage, { x: 10, y: 12, width: 100, height: 18 })
+      source.addPage([180, 140]).drawRectangle({ x: 1, y: 1, width: 8, height: 8, color: rgb(0, 0, 0) })
+      const bytes = await source.save()
+      const worker = await workerManager.getPDFWorker()
+      const blank = await worker.findBlankPages(bytes)
+      assert(blank.join(',') === '1', 'Expected only the genuinely blank page to be removable.')
+      const output = await PDFDocument.load(await worker.removePages(bytes, blank))
+      assert(output.getPages().map(page => page.getWidth()).join(',') === '120,160,180', 'Expected the other pages to stay in order.')
+      assert(output.getForm().getTextField('answer'), 'Expected form fields to survive page removal.')
+      return 'Detected one blank page and preserved the text, drawing, and form pages.'
+    }),
+    () => runTest('annotation-cleanup', 'Remove page comments and preserve form widgets', async () => {
+      const source = await PDFDocument.create()
+      const page = source.addPage([200, 200])
+      const field = source.getForm().createTextField('answer')
+      field.addToPage(page, { x: 10, y: 12, width: 100, height: 18 })
+      field.setText('Keep this value')
+      page.node.addAnnot(source.context.register(source.context.obj({
+        Type: 'Annot', Subtype: 'Text', Rect: [20, 70, 40, 90], Contents: PDFString.of('Remove this comment')
+      })))
+      const worker = await workerManager.getPDFWorker()
+      const output = await PDFDocument.load(await worker.removeAnnotations(await source.save()))
+      const annotations = output.getPage(0).node.Annots()
+      assert(annotations?.size() === 1, 'Expected only the form widget to remain on the page.')
+      assert(output.getForm().getTextField('answer').getText() === 'Keep this value', 'Expected the form value to survive annotation cleanup.')
+      return 'Removed a page comment and retained the interactive form field and its value.'
+    }),
+    () => runTest('pdf-security-roundtrip', 'Encrypt, decrypt, and change PDF permissions', async () => {
+      const userPassword = 'fixture-open-password'
+      const ownerPassword = 'fixture-owner-password'
+      const encrypted = await processPdfSecurity(fixtures.formPdf, {
+        mode: 'encrypt', userPassword, ownerPassword,
+        permissions: { printing: 'none', modify: 'none', extract: false }
+      })
+      const structure = await PDFDocument.load(encrypted, { ignoreEncryption: true, updateMetadata: false })
+      const encryptDict = structure.context.lookup(structure.context.trailerInfo.Encrypt, PDFDict)
+      const cryptFilter = encryptDict.lookup(PDFName.of('CF'), PDFDict).lookup(PDFName.of('StdCF'), PDFDict)
+      assert(encryptDict.lookup(PDFName.of('Length'), PDFNumber).asNumber() === 256 &&
+        cryptFilter.lookup(PDFName.of('CFM'), PDFName).asString() === '/AESV3', 'Expected actual AES-256 encryption.')
+
+      const locked = getDocument({ data: encrypted.slice() })
+      try {
+        const requiresPassword = await locked.promise.then(() => false, (error: unknown) =>
+          (error as { code?: number }).code === PasswordResponses.NEED_PASSWORD)
+        assert(requiresPassword, 'Opening the encrypted PDF must require a password.')
+      } finally {
+        await locked.destroy()
+      }
+      await assertRejects(processPdfSecurity(encrypted, { mode: 'decrypt', password: 'fixture-wrong-password' }),
+        'A wrong password must not produce a decrypted PDF.')
+
+      const cleared = await processPdfSecurity(encrypted, { mode: 'decrypt', password: userPassword })
+      const decrypted = await PDFDocument.load(cleared, { updateMetadata: false })
+      assert(!decrypted.isEncrypted && decrypted.getPageCount() === 1, 'Decryption must remove protection and keep the page.')
+      assert(decrypted.getForm().getTextField('FullName').getText() === 'Original Name', 'Decryption lost the form field value.')
+      const verified = await loadPDFDocument(cleared)
+      try {
+        assert((await extractPageText(await verified.getPage(1))).includes('Form Fixture'), 'Decryption lost page text.')
+      } finally {
+        await verified.destroy()
+      }
+
+      const changes = {
+        mode: 'permissions' as const, userPassword: 'fixture-next-open', ownerPassword: 'fixture-next-owner',
+        permissions: { printing: 'low' as const, modify: 'form' as const, extract: true }
+      }
+      await assertRejects(processPdfSecurity(encrypted, { ...changes, password: userPassword }),
+        'The open password must not authorize permission changes.')
+      const updated = await processPdfSecurity(encrypted, { ...changes, password: ownerPassword })
+      await assertRejects(processPdfSecurity(updated, { mode: 'decrypt', password: userPassword }),
+        'The original open password must stop working after the permission update.')
+      const inspection = getDocument({ data: updated.slice(), password: changes.userPassword })
+      try {
+        const doc = await inspection.promise
+        const permissions = await doc.getPermissions()
+        assert(permissions && permissions.includes(PermissionFlag.PRINT) && !permissions.includes(PermissionFlag.PRINT_HIGH_QUALITY),
+          'Expected low-resolution printing only.')
+        assert(permissions.includes(PermissionFlag.FILL_INTERACTIVE_FORMS) && !permissions.includes(PermissionFlag.MODIFY_CONTENTS) &&
+          permissions.includes(PermissionFlag.COPY), 'Expected the requested form and copying permissions.')
+      } finally {
+        await inspection.destroy()
+      }
+      return 'Verified AES-256, password rejection, content and form preservation, and owner-authorized permission changes.'
+    }),
+    () => runTest('render-failure', 'Render failure propagation', async () => {
+      let rejected = false
+
+      try {
+        await workerManager.renderPageAsImage(new Uint8Array([1, 2, 3]), 0, { scale: 1 })
+      } catch {
+        rejected = true
+      }
+
+      assert(rejected, 'Invalid PDF data returned a rendered image instead of failing.')
+      return 'Rejected invalid PDF data instead of returning a placeholder image.'
+    }),
+    () => runTest('ocr-failure', 'OCR failure propagation', async () => {
+      let rejected = false
+
+      try {
+        await workerManager.performOCR(null as unknown as ImageData, { language: 'eng' })
+      } catch {
+        rejected = true
+      }
+
+      assert(rejected, 'Invalid image data returned an OCR result instead of failing.')
+      return 'Rejected invalid image data instead of returning error text as OCR output.'
+    }),
+    () => runTest('encryption-analysis-failure', 'Encryption analysis failure propagation', async () => {
+      let rejected = false
+
+      try {
+        await workerManager.analyzeEncryption(new Uint8Array([1, 2, 3]))
+      } catch {
+        rejected = true
+      }
+
+      assert(rejected, 'Invalid PDF data was reported as unencrypted.')
+      return 'Rejected invalid PDF data instead of reporting an unencrypted document.'
     })
   ]
 
