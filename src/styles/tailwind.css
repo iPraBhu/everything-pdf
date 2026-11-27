@@ -261,10 +261,6 @@
     color: var(--accent);
   }
 
-  .site-theme-button {
-    @apply col-start-2 row-start-1 h-11 w-11 justify-self-end p-0 md:col-start-3;
-  }
-
   .home-hero {
     @apply isolate grid overflow-hidden rounded-2xl border lg:grid-cols-[1fr_0.95fr];
     border-color: var(--line);
@@ -422,6 +418,58 @@
   .home-task p {
     @apply mt-1.5 text-xs leading-5 sm:text-sm;
     color: var(--ink-muted);
+  }
+
+  .tool-title-bar {
+    @apply flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3 sm:px-6 sm:py-4;
+    background: var(--bg-elevated);
+  }
+
+  .tool-content {
+    @apply min-w-0 p-3 sm:p-6;
+  }
+
+  .tool-section {
+    @apply min-w-0 rounded-xl border p-4 sm:p-5;
+    background: var(--bg-elevated);
+  }
+
+  .tool-section-title {
+    @apply mb-3 flex items-center gap-2 text-base font-semibold;
+    color: var(--ink);
+  }
+
+  .tool-action-bar {
+    @apply sticky bottom-0 z-10 flex flex-wrap items-center justify-end gap-2 border-t px-3 pt-2 sm:px-6 sm:pt-3;
+    padding-bottom: calc(0.5rem + env(safe-area-inset-bottom, 0px));
+    background: var(--bg-elevated);
+  }
+
+  .tool-action-bar .btn-primary {
+    @apply w-full sm:w-auto;
+  }
+
+  .tool-workbench:has(.tool-action-bar) {
+    max-height: none;
+    overflow: visible;
+  }
+
+  .app-shell:has(.tool-action-bar) .batch-processor-panel {
+    bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .tool-disclosure {
+    @apply rounded-xl border px-3;
+  }
+
+  .tool-disclosure > summary {
+    @apply min-h-11 cursor-pointer rounded-xl py-3 text-sm font-semibold;
+    color: var(--ink);
+  }
+
+  .tool-disclosure > summary:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
 
   @media (max-width: 359px) {

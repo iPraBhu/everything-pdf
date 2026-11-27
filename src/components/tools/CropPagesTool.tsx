@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, Crop, Download, RefreshCw, RotateCw, Move, ZoomIn, ZoomOut, Maximize2, Square, Scissors, Eye } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { cropAreaToPdfBox, findContentBounds, getPresetCropArea, type CropArea, type CropPreset } from '../../lib/cropDetection'
@@ -31,7 +32,7 @@ const CropPagesTool: React.FC = () => {
   const [fileError, setFileError] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<CropOptions>({
@@ -49,7 +50,7 @@ const CropPagesTool: React.FC = () => {
   const previewCrop = isPreset && previewSize ? getPresetCropArea(previewSize, options.preset) : cropArea
   const displayedCrop = previewCrop ?? cropArea
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       alert('Please select a PDF file')
       return
@@ -61,6 +62,8 @@ const CropPagesTool: React.FC = () => {
     setCropArea({ x: 0, y: 0, width: 100, height: 100 })
     await generatePreview(file, 1)
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const generatePreview = async (file: File, pageNumber: number) => {
     const request = ++previewRequest.current
@@ -297,7 +300,7 @@ const CropPagesTool: React.FC = () => {
         data: result
       } as any
       
-      addFile(pdfFile)
+      publishResult(pdfFile)
 
       updateJob(jobId, {
         status: 'completed',
@@ -347,7 +350,7 @@ const CropPagesTool: React.FC = () => {
   return (
     <div className="h-full flex flex-col">
       {/* Header */}
-      <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
+      <div className="tool-title-bar">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center space-x-3">
             <div className="w-10 h-10 bg-orange-100 dark:bg-orange-900 rounded-lg flex items-center justify-center">
@@ -355,70 +358,45 @@ const CropPagesTool: React.FC = () => {
             </div>
             <div>
               <h1 className="text-xl font-semibold text-gray-900 dark:text-gray-100">Crop Pages</h1>
-              <p className="text-sm text-gray-500 dark:text-gray-400">Trim and resize PDF pages to specific dimensions</p>
             </div>
           </div>
-          {selectedFile && (
-            <button
-              onClick={handleCropPDF}
-              disabled={isProcessing || !preview || presetDoesNotFitCurrentPage}
-              className="flex items-center px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-            >
-              {isProcessing ? (
-                <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
-              ) : (
-                <Crop className="w-4 h-4 mr-2" />
-              )}
-              {isProcessing ? 'Cropping...' : 'Crop PDF'}
-            </button>
-          )}
         </div>
       </div>
 
-      <div className="flex-1 flex overflow-hidden">
+      <div className="tool-content flex flex-1 flex-col gap-4 lg:flex-row lg:gap-6">
         {/* Main Content */}
-        <div className="flex-1 overflow-auto p-6 space-y-6">
+        <div className="min-w-0 flex-1 space-y-4">
           {fileError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{fileError}</p>}
           {/* File Upload */}
           <div
-            className={`relative border-2 border-dashed rounded-lg p-6 transition-colors ${
-              isDragOver
-                ? 'border-orange-400 bg-orange-50 dark:bg-orange-900/20'
-                : 'border-gray-300 dark:border-gray-600 hover:border-gray-400 dark:hover:border-gray-500'
-            }`}
+            className={`tool-section transition-colors ${isDragOver ? 'border-[color:var(--accent)]' : ''}`}
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
           >
-            <div className="text-center">
-              <Upload className="mx-auto h-12 w-12 text-gray-400" />
-              <div className="mt-4">
-                <label htmlFor="file-upload" className="cursor-pointer">
-                  <span className="text-base font-medium text-orange-600 hover:text-orange-500">
-                    Upload a PDF file
-                  </span>
-                  <span className="text-gray-500 dark:text-gray-400"> or drag and drop</span>
-                </label>
-                <input
-                  ref={fileInputRef}
-                  id="file-upload"
-                  name="file-upload"
-                  type="file"
-                  className="sr-only"
-                  accept=".pdf"
-                  onChange={handleFileInputChange}
-                />
-              </div>
-              <p className="text-xs text-gray-500 dark:text-gray-400">PDF files up to 10MB</p>
+            <h2 className="tool-section-title">Source PDF</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {selectedFile && <p className="min-w-0 break-all text-sm font-medium">{selectedFile.name}</p>}
+              <button type="button" onClick={() => fileInputRef.current?.click()} className="btn btn-secondary">
+                <Upload className="size-4" aria-hidden="true" />
+                {selectedFile ? 'Replace PDF' : 'Choose PDF'}
+              </button>
             </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              className="hidden"
+              accept=".pdf"
+              onChange={handleFileInputChange}
+            />
           </div>
 
           {/* Crop Settings */}
           {selectedFile && (
-            <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-6">
-              <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-4">Crop Settings</h3>
+            <div className="tool-section">
+              <h2 className="tool-section-title">Crop settings</h2>
               
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 {/* Crop Mode */}
                 <div>
                   <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
@@ -428,7 +406,7 @@ const CropPagesTool: React.FC = () => {
                     aria-label="Crop mode"
                     value={options.mode}
                     onChange={(e) => setOptions({ ...options, mode: e.target.value as any })}
-                    className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                    className="input min-h-11"
                   >
                     <option value="manual">Manual Selection</option>
                     <option value="preset">Preset Dimensions</option>
@@ -446,7 +424,7 @@ const CropPagesTool: React.FC = () => {
                       value={options.preset}
                       aria-label="Crop preset"
                       onChange={(e) => setOptions({ ...options, preset: e.target.value as CropPreset })}
-                      className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                      className="input min-h-11"
                     >
                       <option value="letter">Letter (8.5" × 11")</option>
                       <option value="a4">A4 (210 × 297 mm)</option>
@@ -465,93 +443,16 @@ const CropPagesTool: React.FC = () => {
                   </div>
                 )}
 
-                {/* Units */}
-                {!isPreset && <div>
-                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                    Inset units
-                  </label>
-                  <select
-                    value={options.units}
-                    onChange={(e) => setOptions({ ...options, units: e.target.value as any })}
-                    className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                  >
-                    <option value="percent">Percentage</option>
-                    <option value="inches">Inches</option>
-                    <option value="mm">Millimeters</option>
-                    <option value="points">Points</option>
-                  </select>
-                </div>}
-
-                {/* Crop Coordinates */}
-                <div className="lg:col-span-2">
-                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                    Crop Area (%)
-                  </label>
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    <div>
-                      <label className="block text-xs text-gray-500 mb-1">X</label>
-                      <input
-                        type="number"
-                        disabled={isPreset || isAutomatic}
-                        value={displayedCrop.x.toFixed(1)}
-                        onChange={(e) => handleCropAreaChange({ x: parseFloat(e.target.value) || 0 })}
-                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                        min="0"
-                        max="100"
-                        step="0.1"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-gray-500 mb-1">Y</label>
-                      <input
-                        type="number"
-                        disabled={isPreset || isAutomatic}
-                        value={displayedCrop.y.toFixed(1)}
-                        onChange={(e) => handleCropAreaChange({ y: parseFloat(e.target.value) || 0 })}
-                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                        min="0"
-                        max="100"
-                        step="0.1"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-gray-500 mb-1">Width</label>
-                      <input
-                        type="number"
-                        disabled={isPreset || isAutomatic}
-                        value={displayedCrop.width.toFixed(1)}
-                        onChange={(e) => handleCropAreaChange({ width: parseFloat(e.target.value) || 1 })}
-                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                        min="1"
-                        max="100"
-                        step="0.1"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-gray-500 mb-1">Height</label>
-                      <input
-                        type="number"
-                        disabled={isPreset || isAutomatic}
-                        value={displayedCrop.height.toFixed(1)}
-                        onChange={(e) => handleCropAreaChange({ height: parseFloat(e.target.value) || 1 })}
-                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                        min="1"
-                        max="100"
-                        step="0.1"
-                      />
-                    </div>
-                  </div>
-                </div>
-
                 {/* Apply To Pages */}
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                  <label htmlFor="crop-scope" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
                     Apply to Pages
                   </label>
                   <select
+                    id="crop-scope"
                     value={options.applyToPages}
                     onChange={(e) => setOptions({ ...options, applyToPages: e.target.value as any })}
-                    className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                    className="input min-h-11"
                   >
                     <option value="all">All pages</option>
                     <option value="range">Page range</option>
@@ -563,65 +464,155 @@ const CropPagesTool: React.FC = () => {
                 {/* Page Range */}
                 {options.applyToPages === 'range' && (
                   <div>
-                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                    <label htmlFor="crop-range" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
                       Page Range
                     </label>
                     <input
+                      id="crop-range"
                       type="text"
                       value={options.pageRange}
                       onChange={(e) => setOptions({ ...options, pageRange: e.target.value })}
                       placeholder="e.g., 1-5, 8, 10-12"
-                      className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                      className="input min-h-11"
                     />
                   </div>
                 )}
 
-                {/* Options */}
-                {!isPreset && <div className="lg:col-span-2 space-y-3">
-                  <label className="flex items-center">
-                    <input
-                      type="checkbox"
-                      checked={options.removeWhitespace}
-                      onChange={(e) => setOptions({ ...options, removeWhitespace: e.target.checked })}
-                      className="mr-2"
-                    />
-                    <span className="text-sm text-gray-700 dark:text-gray-300">
-                      Remove whitespace automatically
-                    </span>
-                  </label>
-                  
-                  
-                  <div>
-                    <label className="block text-sm text-gray-700 dark:text-gray-300 mb-1">
-                      Inset: {options.margin} {options.units}
-                    </label>
-                    <input
-                      type="range"
-                      min="0"
-                      max="10"
-                      step="0.5"
-                      value={options.margin}
-                      onChange={(e) => setOptions({ ...options, margin: parseFloat(e.target.value) })}
-                      className="w-full"
-                    />
-                  </div>
-                </div>}
+                {!isPreset && (
+                  <details className="tool-disclosure lg:col-span-2">
+                    <summary>Advanced crop settings</summary>
+                    <div className="grid grid-cols-1 gap-4 pb-4 lg:grid-cols-2">
+                      {/* Units */}
+                      <div>
+                        <label htmlFor="crop-units" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                          Inset units
+                        </label>
+                        <select
+                          id="crop-units"
+                          value={options.units}
+                          onChange={(e) => setOptions({ ...options, units: e.target.value as any })}
+                          className="input min-h-11"
+                        >
+                          <option value="percent">Percentage</option>
+                          <option value="inches">Inches</option>
+                          <option value="mm">Millimeters</option>
+                          <option value="points">Points</option>
+                        </select>
+                      </div>
+
+                      {/* Crop Coordinates */}
+                      {!isAutomatic && <fieldset className="min-w-0 lg:col-span-2">
+                        <legend className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                          Crop Area (%)
+                        </legend>
+                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                          <div>
+                            <label htmlFor="crop-x" className="block text-xs text-gray-500 mb-1">X</label>
+                            <input
+                              id="crop-x"
+                              type="number"
+                              value={displayedCrop.x.toFixed(1)}
+                              onChange={(e) => handleCropAreaChange({ x: parseFloat(e.target.value) || 0 })}
+                              className="input min-h-11"
+                              min="0"
+                              max="100"
+                              step="0.1"
+                            />
+                          </div>
+                          <div>
+                            <label htmlFor="crop-y" className="block text-xs text-gray-500 mb-1">Y</label>
+                            <input
+                              id="crop-y"
+                              type="number"
+                              value={displayedCrop.y.toFixed(1)}
+                              onChange={(e) => handleCropAreaChange({ y: parseFloat(e.target.value) || 0 })}
+                              className="input min-h-11"
+                              min="0"
+                              max="100"
+                              step="0.1"
+                            />
+                          </div>
+                          <div>
+                            <label htmlFor="crop-width" className="block text-xs text-gray-500 mb-1">Width</label>
+                            <input
+                              id="crop-width"
+                              type="number"
+                              value={displayedCrop.width.toFixed(1)}
+                              onChange={(e) => handleCropAreaChange({ width: parseFloat(e.target.value) || 1 })}
+                              className="input min-h-11"
+                              min="1"
+                              max="100"
+                              step="0.1"
+                            />
+                          </div>
+                          <div>
+                            <label htmlFor="crop-height" className="block text-xs text-gray-500 mb-1">Height</label>
+                            <input
+                              id="crop-height"
+                              type="number"
+                              value={displayedCrop.height.toFixed(1)}
+                              onChange={(e) => handleCropAreaChange({ height: parseFloat(e.target.value) || 1 })}
+                              className="input min-h-11"
+                              min="1"
+                              max="100"
+                              step="0.1"
+                            />
+                          </div>
+                        </div>
+                      </fieldset>}
+
+                      {/* Options */}
+                      <div className="lg:col-span-2 space-y-3">
+                        <label className="flex min-h-11 cursor-pointer items-center">
+                          <input
+                            type="checkbox"
+                            checked={options.removeWhitespace}
+                            onChange={(e) => setOptions({ ...options, removeWhitespace: e.target.checked })}
+                            className="mr-2"
+                          />
+                          <span className="text-sm text-gray-700 dark:text-gray-300">
+                            Remove whitespace automatically
+                          </span>
+                        </label>
+
+
+                        <div>
+                          <label htmlFor="crop-inset" className="block text-sm text-gray-700 dark:text-gray-300 mb-1">
+                            Inset: {options.margin} {options.units}
+                          </label>
+                          <input
+                            id="crop-inset"
+                            type="range"
+                            min="0"
+                            max="10"
+                            step="0.5"
+                            value={options.margin}
+                            onChange={(e) => setOptions({ ...options, margin: parseFloat(e.target.value) })}
+                            className="min-h-11 w-full"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+                )}
 
                 {/* Action Buttons */}
-                {!isPreset && <div className="lg:col-span-2 flex space-x-3">
+                {!isPreset && <div className="flex flex-wrap gap-2 lg:col-span-2">
                   <button
                     onClick={handleAutoDetectCrop}
-                    className="flex items-center px-3 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors"
+                    type="button"
+                    className="btn btn-secondary"
                   >
-                    <Eye className="w-4 h-4 mr-2" />
+                    <Eye className="size-4" aria-hidden="true" />
                     Auto-detect
                   </button>
                   
                   <button
                     onClick={handleResetCrop}
-                    className="flex items-center px-3 py-2 bg-gray-600 text-white rounded-md hover:bg-gray-700 transition-colors"
+                    type="button"
+                    className="btn btn-secondary"
                   >
-                    <RefreshCw className="w-4 h-4 mr-2" />
+                    <RefreshCw className="size-4" aria-hidden="true" />
                     Reset
                   </button>
                 </div>}
@@ -632,8 +623,8 @@ const CropPagesTool: React.FC = () => {
 
         {/* Preview Panel */}
         {selectedFile && preview && (
-          <div className="w-96 border-l border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 p-4">
-            <h3 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">Preview</h3>
+          <div className="tool-section w-full self-start lg:w-96 lg:shrink-0">
+            <h2 className="tool-section-title">Preview</h2>
             
             {/* Page Navigation */}
             {totalPages > 1 && (
@@ -641,7 +632,7 @@ const CropPagesTool: React.FC = () => {
                 <button
                   onClick={() => handlePageChange(currentPage - 1)}
                   disabled={currentPage <= 1}
-                  className="px-3 py-1 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded text-sm disabled:opacity-50"
+                  className="btn btn-secondary px-2 sm:px-3"
                 >
                   Previous
                 </button>
@@ -651,7 +642,7 @@ const CropPagesTool: React.FC = () => {
                 <button
                   onClick={() => handlePageChange(currentPage + 1)}
                   disabled={currentPage >= totalPages}
-                  className="px-3 py-1 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded text-sm disabled:opacity-50"
+                  className="btn btn-secondary px-2 sm:px-3"
                 >
                   Next
                 </button>
@@ -662,14 +653,18 @@ const CropPagesTool: React.FC = () => {
             <div className="flex items-center justify-center space-x-2 mb-3">
               <button
                 onClick={() => setZoom(Math.max(50, zoom - 25))}
-                className="p-1 bg-gray-200 dark:bg-gray-700 rounded"
+                type="button"
+                aria-label="Zoom out"
+                className="btn btn-secondary size-11 p-0"
               >
                 <ZoomOut className="w-3 h-3" />
               </button>
               <span className="text-sm text-gray-600 dark:text-gray-400">{zoom}%</span>
               <button
                 onClick={() => setZoom(Math.min(200, zoom + 25))}
-                className="p-1 bg-gray-200 dark:bg-gray-700 rounded"
+                type="button"
+                aria-label="Zoom in"
+                className="btn btn-secondary size-11 p-0"
               >
                 <ZoomIn className="w-3 h-3" />
               </button>
@@ -748,6 +743,15 @@ const CropPagesTool: React.FC = () => {
           </div>
         )}
       </div>
+      {selectedFile && (
+        <div className="tool-action-bar">
+          <button type="button" onClick={handleCropPDF} disabled={isProcessing || !preview || presetDoesNotFitCurrentPage}
+            className="btn btn-primary">
+            {isProcessing ? <RefreshCw className="size-4 animate-spin" aria-hidden="true" /> : <Crop className="size-4" aria-hidden="true" />}
+            {isProcessing ? 'Cropping...' : 'Crop PDF'}
+          </button>
+        </div>
+      )}
     </div>
   )
 }

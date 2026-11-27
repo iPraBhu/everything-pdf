@@ -9,6 +9,8 @@ export interface PDFFile {
   data: Uint8Array
   lastModified: number
   thumbnail?: string
+  isUpload?: boolean
+  requiresPassword?: boolean
 }
 
 export interface PDFPage {
@@ -22,6 +24,7 @@ export interface AppState {
   // Files
   files: PDFFile[]
   activeFileId: string | null
+  sessionSelectionVersion: number
   
   // UI State
   theme: 'light' | 'dark' | 'system'
@@ -45,6 +48,7 @@ export interface AppState {
   addFile: (file: PDFFile) => void
   removeFile: (fileId: string) => void
   setActiveFile: (fileId: string | null) => void
+  refreshSessionSelection: () => void
   updateFile: (fileId: string, updates: Partial<PDFFile>) => void
   
   // UI Actions
@@ -75,6 +79,7 @@ export const useAppStore = create<AppState>()(
       // Initial state
       files: [],
       activeFileId: null,
+      sessionSelectionVersion: 0,
       theme: 'system',
       sidebarCollapsed: false,
       currentTool: null,
@@ -101,6 +106,7 @@ export const useAppStore = create<AppState>()(
       })),
       
       setActiveFile: (fileId) => set({ activeFileId: fileId }),
+      refreshSessionSelection: () => set(state => ({ sessionSelectionVersion: state.sessionSelectionVersion + 1 })),
       
       updateFile: (fileId, updates) => set((state) => ({
         files: state.files.map(f => 

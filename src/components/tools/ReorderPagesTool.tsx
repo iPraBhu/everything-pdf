@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef } from 'react'
 import { Upload, ArrowUpDown, Download, Eye, AlertCircle, RefreshCw, Trash2, RotateCw, Copy } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 
@@ -20,15 +21,17 @@ const ReorderPagesTool: React.FC = () => {
   const [totalPages, setTotalPages] = useState<number>(0)
   
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type === 'application/pdf') {
       setSelectedFile(file)
       await loadPages(file)
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const loadPages = async (file: File) => {
     setIsLoadingPages(true)
@@ -206,25 +209,16 @@ const ReorderPagesTool: React.FC = () => {
       const result = await workerManager.extractPages(uint8Array, pageIndices)
       
       // Create new file with reordered pages
-      const blob = new Blob([new Uint8Array(result)], { type: 'application/pdf' })
       const fileName = selectedFile.name.replace(/\.pdf$/i, '_reordered.pdf')
       
-      addFile({
+      publishResult({
         id: `reorder-${Date.now()}`,
         name: fileName,
-        size: blob.size,
+        size: result.byteLength,
         pageCount: pages.length,
-        data: new Uint8Array(await blob.arrayBuffer()),
+        data: result,
         lastModified: Date.now()
       })
-      
-      // Download the file
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = fileName
-      a.click()
-      URL.revokeObjectURL(url)
       
       // Update job status
       updateJob(jobId, {

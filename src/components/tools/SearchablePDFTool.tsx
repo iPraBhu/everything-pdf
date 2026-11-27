@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useEffect } from 'react'
 import { Upload, Download, RefreshCw, Search, FileText, Settings, Layers, Eye, EyeOff, Copy, CheckCircle2, AlertCircle } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 
@@ -41,7 +42,7 @@ const SearchablePDFTool: React.FC = () => {
   const [showTextLayer, setShowTextLayer] = useState(true)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<SearchableOptions>({
@@ -61,7 +62,7 @@ const SearchablePDFTool: React.FC = () => {
     { code: 'swe', name: 'Swedish', popular: false }
   ]
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       alert('Please select a PDF file.')
       return
@@ -95,6 +96,8 @@ const SearchablePDFTool: React.FC = () => {
       alert('Error loading PDF file. Please try again.')
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault()
@@ -279,7 +282,7 @@ const SearchablePDFTool: React.FC = () => {
         data: searchablePdfData
       } as any
       
-      addFile(searchablePdf)
+      publishResult(searchablePdf)
 
       updateJob(jobId, {
         status: 'completed',

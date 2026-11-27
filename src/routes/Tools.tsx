@@ -1,5 +1,5 @@
-import { useMemo, useState, type ComponentType } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -63,8 +63,12 @@ import { RemoveAnnotationsTool, RemoveBlankPagesTool } from '../components/tools
 import BatchOperationsTool from '../components/tools/BatchOperationsTool'
 import ProjectSnapshotsTool from '../components/tools/ProjectSnapshotsTool'
 import { DecryptPdfTool, EncryptPdfTool, PdfPermissionsTool } from '../components/tools/PdfSecurityTool'
-import { useAppStore } from '../state/store'
+import { useAppStore, type PDFFile } from '../state/store'
 import { useJobsStore } from '../state/jobs'
+import { ToolFilesContext } from '../components/ToolFilesContext'
+import { RemoveSessionFileButton } from '../components/RemoveSessionFileButton'
+import { ToolResults } from '../components/ToolResults'
+import { ToolResultsContext } from '../components/ToolResultsContext'
 
 interface Tool {
   id: string
@@ -123,14 +127,111 @@ const categories = [
   { id: 'advanced', name: 'Advanced', icon: Settings }
 ]
 
+const multiFileTools = new Set(['merge', 'interleave', 'compress', 'watermark', 'batch'])
+const requiresMultipleFiles = new Set(['merge', 'interleave'])
+
+function takesPdf(id: string) {
+  return id !== 'convert-to-pdf' && id !== 'project'
+}
+
+function acceptsProtectedPdf(id: string) {
+  return id === 'decrypt' || id === 'security'
+}
+
+function ToolWorkbench({ id, component: ToolComponent, sourceId }: { id: string; component: ComponentType; sourceId?: string }) {
+  const files = useAppStore(state => state.files)
+  const activeFileId = useAppStore(state => state.activeFileId)
+  const selectionVersion = useAppStore(state => state.sessionSelectionVersion)
+  const initialSelectionVersion = useRef(selectionVersion)
+  const setActiveFile = useAppStore(state => state.setActiveFile)
+  const removeFile = useAppStore(state => state.removeFile)
+  const [inputVersion, setInputVersion] = useState(0)
+  const [manualSource, setManualSource] = useState<{ key: string; selectionVersion: number } | null>(null)
+  const [resultIds, setResultIds] = useState<string[]>([])
+  const [feedback, setFeedback] = useState('')
+  const usesSession = takesPdf(id)
+  const available = useMemo(() => files.filter(file => !file.requiresPassword || acceptsProtectedPdf(id)), [files, id])
+  const multiple = multiFileTools.has(id) && (!sourceId || requiresMultipleFiles.has(id))
+  const useHandoffSource = sourceId && inputVersion === 0 && !manualSource && selectionVersion === initialSelectionVersion.current
+  const activeFile = available.find(file => file.id === (useHandoffSource ? sourceId : activeFileId)) ?? available[0]
+  const inputs = useMemo(() => {
+    if (!usesSession) return []
+    if (multiple) {
+      return sourceId && activeFile ? [activeFile, ...available.filter(file => file.id !== activeFile.id)] : available
+    }
+    return activeFile ? [activeFile] : []
+  }, [activeFile, available, multiple, sourceId, usesSession])
+  const sourceKey = multiple
+    ? inputs.filter(file => file.isUpload || file.id === sourceId).map(file => file.id).join(',')
+    : inputs[0]?.id ?? ''
+  const manualKey = manualSource?.selectionVersion === selectionVersion ? manualSource.key : undefined
+  const keyVersion = multiple || (manualSource && manualKey === undefined) ? selectionVersion : 0
+  const toolInputKey = manualKey ?? `${keyVersion}:${sourceKey}`
+  const resultFiles = resultIds.flatMap(id => {
+    const file = files.find(entry => entry.id === id)
+    return file ? [file] : []
+  })
+
+  const removeSource = (file: PDFFile) => {
+    removeFile(file.id)
+    setManualSource(null)
+    setInputVersion(value => value + 1)
+    setFeedback(`Removed ${file.name} from the session.`)
+  }
+
+  return (
+    <>
+      {usesSession && activeFile && (
+        <section aria-label="Session files" className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-1.5 sm:px-4">
+          {multiple ? (
+            <details className="min-w-0 max-w-full text-sm">
+              <summary className="min-h-11 cursor-pointer rounded-lg px-2 py-3 font-semibold">Session files ({available.length})</summary>
+              <ul className="mt-1 divide-y rounded-lg border bg-[color:var(--bg-elevated)] px-2">
+                {available.map(file => (
+                  <li key={file.id} className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 break-all">{file.name}</span>
+                    <RemoveSessionFileButton name={file.name} onRemove={() => removeSource(file)} />
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : (
+            <>
+              <label htmlFor="tool-session-file" className="text-sm font-semibold text-[color:var(--ink)]">Session PDF</label>
+              <select id="tool-session-file" value={activeFile.id} onChange={event => {
+                setActiveFile(event.target.value)
+                setManualSource(null)
+                setInputVersion(value => value + 1)
+                setFeedback('')
+              }} className="input min-h-11 min-w-0 flex-1 basis-40 truncate py-1 sm:max-w-sm">
+                {available.map(file => <option key={file.id} value={file.id}>{file.name}</option>)}
+              </select>
+              <RemoveSessionFileButton name={activeFile.name} onRemove={() => removeSource(activeFile)} />
+            </>
+          )}
+        </section>
+      )}
+      <p role="status" className="sr-only">{feedback}</p>
+      <WorkbenchStatus key={inputVersion} />
+      <ToolResults files={resultFiles} onSelect={setActiveFile} />
+      <div className="tool-workbench min-w-0 lg:max-h-[calc(100dvh-11rem)] lg:overflow-auto">
+        <ToolResultsContext.Provider value={resultId => setResultIds(ids => [resultId, ...ids.filter(id => id !== resultId)])}>
+          <ToolFilesContext.Provider key={`${inputVersion}:${toolInputKey}`} value={{
+            files: inputs,
+            onManualInput: () => setManualSource({ key: toolInputKey, selectionVersion })
+          }}>
+            <ToolComponent />
+          </ToolFilesContext.Provider>
+        </ToolResultsContext.Provider>
+      </div>
+    </>
+  )
+}
+
 function WorkbenchStatus() {
   const jobs = useJobsStore(state => state.jobs)
-  const files = useAppStore(state => state.files)
-  const setActiveFile = useAppStore(state => state.setActiveFile)
   const [initialJobs] = useState(() => new Set(jobs.map(job => job.id)))
-  const [initialFiles] = useState(() => new Set(files.map(file => file.id)))
   const job = jobs.filter(entry => !initialJobs.has(entry.id)).slice(-1)[0]
-  const output = files.filter(file => !initialFiles.has(file.id)).slice(-1)[0]
   if (!job) return null
 
   const progress = job.progress
@@ -139,33 +240,44 @@ function WorkbenchStatus() {
     : job.status === 'cancelled' ? 'Cancelled' : 'Working...'
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--line)] bg-[color:var(--bg-elevated)] px-5 py-3 text-sm text-[color:var(--ink)]">
-      <div role={job.status === 'failed' ? 'alert' : 'status'}>
+      <div role={job.status === 'failed' ? 'alert' : 'status'} className="min-w-0 [overflow-wrap:anywhere]">
         <strong>{job.name}</strong> {message || status}
         {job.status === 'failed' && job.error && <p className="mt-1">{job.error}</p>}
       </div>
-      {job.status === 'completed' && output && output.lastModified >= job.startTime && (
-        <Link to="/editor" onClick={() => setActiveFile(output.id)} className="btn btn-secondary">Open latest result</Link>
-      )}
     </div>
   )
 }
 
 export function Tools() {
   const [searchParams, setSearchParams] = useSearchParams()
+  const sourceParam = searchParams.get('source')
+  const sourceFile = useAppStore(state => state.files.find(file => file.id === sourceParam))
+  const sourceId = sourceFile?.id
+  const setActiveFile = useAppStore(state => state.setActiveFile)
   const categoryParam = searchParams.get('category')
   const selectedCategory = categories.find(category => category.id === categoryParam)?.id ?? 'all'
-  const setSelectedCategory = (category: string) => setSearchParams(category === 'all' ? {} : { category })
   const [searchQuery, setSearchQuery] = useState('')
   const selectedTool = searchParams.get('tool')
+  const selectToolView = (category: string, tool?: string) => setSearchParams({
+    ...(sourceFile && { source: sourceFile.id }),
+    ...(category !== 'all' && { category }),
+    ...(tool && { tool })
+  })
+
+  useEffect(() => setSearchQuery(''), [sourceId])
+  useEffect(() => {
+    if (sourceId) setActiveFile(sourceId)
+  }, [selectedTool, setActiveFile, sourceId])
 
   const filteredTools = useMemo(() => tools.filter((tool) => {
+    if (sourceFile && (!takesPdf(tool.id) || (sourceFile.requiresPassword && !acceptsProtectedPdf(tool.id)))) return false
     const matchesCategory = selectedCategory === 'all' || tool.category === selectedCategory
     const terms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
     const category = categories.find(entry => entry.id === tool.category)?.name
     const searchable = [tool.name, tool.description, category].join(' ').toLowerCase()
     const matchesSearch = terms.every(term => searchable.includes(term))
     return matchesCategory && matchesSearch
-  }), [searchQuery, selectedCategory])
+  }), [searchQuery, selectedCategory, sourceFile])
 
   const activeCategory = categories.find((category) => category.id === selectedCategory) || categories[0]
   const implementedCount = tools.filter((tool) => tool.component && !tool.comingSoon).length
@@ -173,11 +285,11 @@ export function Tools() {
 
   const handleToolClick = (tool: Tool) => {
     if (tool.comingSoon || !tool.component) return
-    setSearchParams(selectedCategory !== 'all' ? { category: selectedCategory, tool: tool.id } : { tool: tool.id })
+    selectToolView(selectedCategory, tool.id)
   }
 
   const handleBackToTools = () => {
-    setSelectedCategory(selectedCategory)
+    selectToolView(selectedCategory)
   }
 
   if (selectedTool) {
@@ -194,10 +306,7 @@ export function Tools() {
             <p className="min-w-0 flex-1 basis-48 text-sm text-[color:var(--ink-muted)]">{tool.description}</p>
           </div>
           <div className="min-w-0 rounded-2xl border border-[color:var(--line)] bg-[color:var(--bg-elevated)]">
-            <WorkbenchStatus key={`${tool.id}-status`} />
-            <div className="tool-workbench min-w-0 lg:max-h-[calc(100dvh-11rem)] lg:overflow-auto">
-              <ToolComponent key={tool.id} />
-            </div>
+            <ToolWorkbench key={`${tool.id}:${sourceFile?.id ?? ''}`} id={tool.id} component={ToolComponent} sourceId={sourceFile?.id} />
           </div>
         </div>
       )
@@ -238,6 +347,12 @@ export function Tools() {
           </div>
         </div>
       </header>
+      {sourceFile && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-[color:var(--bg-elevated)] px-3 py-2 text-sm">
+          <p className="min-w-0 [overflow-wrap:anywhere]">Choose a tool for <strong>{sourceFile.name}</strong>.</p>
+          <button type="button" className="btn btn-secondary" onClick={() => setSearchParams({})}>Browse all tools</button>
+        </div>
+      )}
 
       <div className="grid min-w-0 gap-5 pt-4 lg:grid-cols-[13rem_minmax(0,1fr)] lg:gap-8 lg:pt-6">
         <div className="min-w-0 lg:sticky lg:top-20 lg:self-start">
@@ -252,7 +367,7 @@ export function Tools() {
                 <button
                   key={category.id}
                   type="button"
-                  onClick={() => setSelectedCategory(category.id)}
+                  onClick={() => selectToolView(category.id)}
                   aria-pressed={isSelected}
                   className={`flex min-h-11 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-3 text-left text-sm font-semibold transition-colors focus-visible:-outline-offset-2 lg:w-full ${isSelected
                     ? 'border-[color:var(--accent)] bg-[color:var(--surface-muted)] text-[color:var(--ink)]'
@@ -270,7 +385,7 @@ export function Tools() {
           <div className="mb-4 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
             <h2 id="catalog-results" className="text-2xl text-[color:var(--ink)]">{activeCategory.name}</h2>
             <p role="status" className="text-sm font-medium tabular-nums text-[color:var(--ink-muted)]">
-              {selectedCategory === 'all' && !searchQuery.trim()
+              {!sourceFile && selectedCategory === 'all' && !searchQuery.trim()
                 ? `${implementedCount} available${plannedCount > 0 ? ` / ${plannedCount} planned` : ''}`
                 : `${filteredTools.length} ${filteredTools.length === 1 ? 'tool' : 'tools'}`}
             </p>
@@ -308,7 +423,7 @@ export function Tools() {
               <Search className="mx-auto mb-3 h-6 w-6 text-[color:var(--accent)]" aria-hidden="true" />
               <h3 className="text-2xl text-[color:var(--ink)]">No matching tools</h3>
               <p className="mx-auto mt-2 max-w-md text-sm text-[color:var(--ink-muted)]">Try a shorter search term or choose another category.</p>
-              <button className="btn btn-secondary mt-4" type="button" onClick={() => { setSearchQuery(''); setSelectedCategory('all') }}>
+              <button className="btn btn-secondary mt-4" type="button" onClick={() => { setSearchQuery(''); selectToolView('all') }}>
                 Clear filters
               </button>
             </div>

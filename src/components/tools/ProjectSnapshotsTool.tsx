@@ -8,6 +8,7 @@ import { useAppStore } from '../../state/store'
 
 export default function ProjectSnapshotsTool() {
   const files = useAppStore(state => state.files)
+  const snapshotFiles = files.filter(file => !file.requiresPassword)
   const [isRestoring, setIsRestoring] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -16,7 +17,7 @@ export default function ProjectSnapshotsTool() {
     setError('')
     setMessage('')
     try {
-      const snapshot = createProjectSnapshot(files)
+      const snapshot = createProjectSnapshot(snapshotFiles)
       downloadTextFile(JSON.stringify(snapshot), 'everything-pdf-project.json', 'application/json')
       setMessage('Project snapshot prepared for download.')
     } catch {
@@ -59,9 +60,12 @@ export default function ProjectSnapshotsTool() {
         <div className="card space-y-4 p-5">
           <h2 className="text-xl text-[color:var(--ink)]">Save snapshot</h2>
           <p className="text-sm text-[color:var(--ink-muted)]">
-            {files.length ? `${files.length} ${files.length === 1 ? 'PDF' : 'PDFs'} ready to save.` : 'Add PDFs in the editor before saving a snapshot.'}
+            {snapshotFiles.length ? `${snapshotFiles.length} ${snapshotFiles.length === 1 ? 'PDF' : 'PDFs'} ready to save.` : 'Add a readable PDF before saving a snapshot.'}
           </p>
-          <button type="button" onClick={saveSnapshot} disabled={!files.length || isRestoring} className="btn btn-primary">
+          {snapshotFiles.length < files.length && (
+            <p className="text-sm text-[color:var(--ink-muted)]">Download password-protected PDFs separately.</p>
+          )}
+          <button type="button" onClick={saveSnapshot} disabled={!snapshotFiles.length || isRestoring} className="btn btn-primary">
             <Download className="h-4 w-4" aria-hidden="true" /> Download snapshot
           </button>
         </div>

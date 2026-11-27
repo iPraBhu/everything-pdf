@@ -1,9 +1,10 @@
 import React, { useState, useRef, useCallback } from 'react'
-import { Upload, Minimize2, RefreshCw, AlertCircle, Zap, Settings, BarChart3, Target } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { Upload, Minimize2, RefreshCw, Zap, Settings, BarChart3, Target, X } from 'lucide-react'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { globalBatchProcessor } from '../../lib/batchProcessor'
+import { useToolFiles } from '../ToolFilesContext'
 
 interface CompressionConfig {
   preset: 'web' | 'print' | 'archive' | 'maximum' | 'custom'
@@ -205,7 +206,7 @@ const PDFCompressionTool: React.FC = () => {
   const [compressionResult, setCompressionResult] = useState<{ original: number; output: number; reduction: number } | null>(null)
   
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const analyzeFile = useCallback(async (file: File): Promise<FileAnalysis> => {
@@ -226,7 +227,7 @@ const PDFCompressionTool: React.FC = () => {
     }
   }, [])
 
-  const handleFileSelect = async (files: FileList) => {
+  const loadFiles = async (files: ArrayLike<File>) => {
     const pdfFiles = Array.from(files).filter(file => file.type === 'application/pdf')
     if (pdfFiles.length !== files.length) {
       alert('Only PDF files can be added.')
@@ -246,6 +247,8 @@ const PDFCompressionTool: React.FC = () => {
     }
     setFileAnalyses(newAnalyses)
   }
+
+  const handleFileSelect = useToolFiles(loadFiles)
 
   const applyPreset = (presetId: string) => {
     const preset = COMPRESSION_PRESETS.find(p => p.id === presetId)
@@ -337,7 +340,7 @@ const PDFCompressionTool: React.FC = () => {
           pageCount,
           data: fileData
         } as any
-        addFile(pdfFile)
+        publishResult(pdfFile)
         
         totalOriginal += originalFile.size
         totalCompressed += fileData.byteLength
@@ -396,7 +399,7 @@ const PDFCompressionTool: React.FC = () => {
             pageCount,
             data: fileData
           } as any
-          addFile(pdfFile)
+          publishResult(pdfFile)
         }
       }
     })
@@ -419,97 +422,79 @@ const PDFCompressionTool: React.FC = () => {
   }
 
   return (
-    <div className="p-6">
-      <div className="flex items-center justify-between mb-6">
-        <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">PDF Compression</h2>
+    <div className="flex h-full flex-col">
+      <div className="tool-title-bar">
         <div className="flex items-center gap-3">
-          {selectedFiles.length > 0 && (
-            <button
-              onClick={addToBatch}
-              className="flex items-center gap-2 px-3 py-2 text-sm bg-purple-600 text-white rounded-lg hover:bg-purple-700 transition-colors"
-            >
-              <Zap className="w-4 h-4" />
-              Add to Batch
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Compression Stats */}
-      {selectedFiles.length > 0 && (
-        <div className="mb-6 p-4 bg-gradient-to-r from-blue-50 to-purple-50 dark:from-blue-900 dark:to-purple-900 rounded-lg border border-blue-200 dark:border-blue-700">
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="text-center">
-              <div className="text-2xl font-bold text-blue-600 dark:text-blue-400">
-                {selectedFiles.length}
-              </div>
-              <div className="text-sm text-gray-600 dark:text-gray-400">Files Selected</div>
-            </div>
-            <div className="text-center">
-              <div className="text-2xl font-bold text-gray-800 dark:text-gray-200">
-                {formatFileSize(selectedFiles.reduce((total, file) => total + file.size, 0))}
-              </div>
-              <div className="text-sm text-gray-600 dark:text-gray-400">Input Size</div>
-            </div>
-            <div className="text-center">
-              <div className="text-2xl font-bold text-gray-800 dark:text-gray-200">
-                {[...fileAnalyses.values()].reduce((total, analysis) => total + analysis.pageCount, 0)}
-              </div>
-              <div className="text-sm text-gray-600 dark:text-gray-400">Readable Pages</div>
-            </div>
-            <div className="text-center">
-              <div className="text-2xl font-bold text-purple-600 dark:text-purple-400">
-                {compressionResult ? `${compressionResult.reduction}%` : 'After run'}
-              </div>
-              <div className="text-sm text-gray-600 dark:text-gray-400">Actual Size Change</div>
-            </div>
+          <div className="grid size-10 place-items-center rounded-lg bg-[color:var(--surface-muted)] text-[color:var(--accent)]">
+            <Minimize2 className="size-5" aria-hidden="true" />
           </div>
+          <h1 className="text-xl font-semibold">Compress PDF</h1>
         </div>
-      )}
-
-      {/* File Upload */}
-      <div
-        onDrop={handleDrop}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        className={`mb-6 border-2 border-dashed rounded-lg p-8 text-center transition-colors ${
-          isDragOver
-            ? 'border-blue-400 bg-blue-50 dark:bg-blue-900'
-            : 'border-gray-300 dark:border-gray-600'
-        }`}
-      >
-        <Upload className="w-12 h-12 mx-auto mb-4 text-gray-400" />
-        <h3 className="text-lg font-medium mb-2 text-gray-900 dark:text-gray-100">
-          Add PDF files to compress
-        </h3>
-        <p className="text-gray-500 dark:text-gray-400 mb-4">
-          Drag and drop PDF files here, or click to browse
-        </p>
-        <button
-          onClick={() => fileInputRef.current?.click()}
-          className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-2 rounded-lg transition-colors"
-        >
-          Select Files
-        </button>
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          accept=".pdf"
-          onChange={handleFileInput}
-          className="hidden"
-        />
       </div>
 
-      <div className="mb-6 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-100">
-        This performs a lossless PDF re-save using object streams. Embedded images are preserved, and the output may be larger than the input. Image quality and size-reduction presets are unavailable.
-      </div>
+      <div className="tool-content mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 gap-4 lg:grid-cols-2 lg:gap-6">
+        <div className="min-w-0 space-y-4">
+          <div
+            onDrop={handleDrop}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            className={`tool-section transition-colors ${isDragOver ? 'border-[color:var(--accent)]' : ''}`}
+          >
+            <h2 className="tool-section-title">Source PDFs</h2>
+            <button type="button" onClick={() => fileInputRef.current?.click()} className="btn btn-secondary">
+              <Upload className="size-4" aria-hidden="true" />
+              {selectedFiles.length ? 'Add PDFs' : 'Select Files'}
+            </button>
+            {!selectedFiles.length && <p className="mt-2 text-sm text-[color:var(--ink-muted)]">Or drop PDFs here.</p>}
+            <input ref={fileInputRef} type="file" multiple accept=".pdf" onChange={handleFileInput} className="hidden" />
+            {/* File List */}
+            {selectedFiles.length > 0 && (
+              <div className="mt-3">
+                <p className="mb-3 text-sm text-[color:var(--ink-muted)]">{selectedFiles.length} {selectedFiles.length === 1 ? 'file' : 'files'} selected</p>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Left Column - Settings */}
-        <div className="space-y-6">
-          <div className="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-700 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
-            This version can rewrite PDF object streams without changing page content. It cannot downsample images, linearize files, or promise a smaller output.
+                <div className="space-y-3 max-h-96 overflow-y-auto">
+                  {selectedFiles.map((file, index) => {
+                    const analysis = fileAnalyses.get(file.name)
+                    return (
+                      <div
+                        key={index}
+                        className="flex items-center justify-between p-3 bg-gray-50 dark:bg-gray-700 rounded border"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="break-words text-sm font-medium">
+                            {file.name}
+                          </div>
+                          {analysis && (
+                            <div className="text-xs text-gray-500 dark:text-gray-400 mt-1 grid grid-cols-2 gap-2">
+                              <span>{formatFileSize(analysis.originalSize)}</span>
+                              <span>{analysis.pageCount} pages</span>
+                            </div>
+                          )}
+                        </div>
+
+                        <button
+                          onClick={() => removeFile(index)}
+                          type="button"
+                          aria-label={`Remove ${file.name} from compression`}
+                          className="btn btn-ghost size-11 shrink-0 p-0 hover:text-red-600"
+                        >
+                          <X className="size-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+                <button type="button" onClick={addToBatch} disabled={isProcessing} className="btn btn-ghost mt-2">
+                  <Zap className="size-4" aria-hidden="true" />
+                  Add to Batch Queue
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="tool-section">
+            <h2 className="tool-section-title">Compression settings</h2>
+            <p className="text-sm text-[color:var(--ink-muted)]">Lossless compression rewrites PDF object streams and preserves images. The output may be larger than the source.</p>
           </div>
           {false && (
           <>
@@ -711,99 +696,26 @@ const PDFCompressionTool: React.FC = () => {
           )}
         </div>
 
-        {/* Right Column - File List & Analysis */}
-        <div className="space-y-6">
-          {/* File List */}
-          {selectedFiles.length > 0 && (
-            <div className="p-4 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700">
-              <h4 className="font-medium text-gray-900 dark:text-gray-100 mb-4">
-                Files to Compress ({selectedFiles.length})
-              </h4>
-              
-              <div className="space-y-3 max-h-96 overflow-y-auto">
-                {selectedFiles.map((file, index) => {
-                  const analysis = fileAnalyses.get(file.name)
-                  return (
-                    <div
-                      key={index}
-                      className="flex items-center justify-between p-3 bg-gray-50 dark:bg-gray-700 rounded border"
-                    >
-                      <div className="flex-1">
-                        <div className="font-medium text-gray-900 dark:text-gray-100 text-sm">
-                          {file.name}
-                        </div>
-                        {analysis && (
-                          <div className="text-xs text-gray-500 dark:text-gray-400 mt-1 grid grid-cols-2 gap-2">
-                            <span>{formatFileSize(analysis.originalSize)}</span>
-                            <span>{analysis.pageCount} pages</span>
-                          </div>
-                        )}
-                      </div>
-                      
-                      <button
-                        onClick={() => removeFile(index)}
-                        className="ml-3 text-red-500 hover:text-red-700"
-                      >
-                        ×
-                      </button>
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* Compression Result */}
-          {(selectedFiles.length > 0 || compressionResult) && (
-            <div className="p-4 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700">
-              <h4 className="font-medium text-gray-900 dark:text-gray-100 mb-2">Actual Output</h4>
-              {compressionResult ? (
-                <p className="text-sm text-gray-600 dark:text-gray-400">
-                  {formatFileSize(compressionResult.original)} to {formatFileSize(compressionResult.output)} ({compressionResult.reduction}% size change).
-                </p>
-              ) : (
-                <p className="text-sm text-gray-600 dark:text-gray-400">The output size and actual size change will appear after processing.</p>
-              )}
-            </div>
-          )}
+        <div className="min-w-0">
+          <div className="tool-section">
+            <h2 className="tool-section-title">Output preview</h2>
+            {compressionResult ? (
+              <p role="status" className="text-sm text-[color:var(--ink-muted)]">
+                {formatFileSize(compressionResult.original)} to {formatFileSize(compressionResult.output)} ({compressionResult.reduction}% size change).
+              </p>
+            ) : (
+              <p className="text-sm text-[color:var(--ink-muted)]">Output size appears after you compress the PDFs.</p>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Action Buttons */}
       {selectedFiles.length > 0 && (
-        <div className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-4">
-          <button
-            onClick={handleCompress}
-            disabled={isProcessing}
-            className="bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-medium py-3 px-6 rounded-lg transition-colors flex items-center justify-center gap-2"
-          >
-            {isProcessing ? (
-              <RefreshCw className="w-5 h-5 animate-spin" />
-            ) : (
-              <Minimize2 className="w-5 h-5" />
-            )}
+        <div className="tool-action-bar">
+          <button type="button" onClick={handleCompress} disabled={isProcessing} className="btn btn-primary">
+            {isProcessing ? <RefreshCw className="size-4 animate-spin" aria-hidden="true" /> : <Minimize2 className="size-4" aria-hidden="true" />}
             {isProcessing ? 'Compressing...' : 'Compress Files'}
           </button>
-          
-          <button
-            onClick={addToBatch}
-            disabled={isProcessing}
-            className="bg-purple-600 hover:bg-purple-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-medium py-3 px-6 rounded-lg transition-colors flex items-center justify-center gap-2"
-          >
-            <Zap className="w-5 h-5" />
-            Add to Batch Queue
-          </button>
-        </div>
-      )}
-
-      {selectedFiles.length === 0 && (
-        <div className="p-4 bg-yellow-50 dark:bg-yellow-900 border border-yellow-200 dark:border-yellow-700 rounded-lg">
-          <div className="flex items-center gap-2">
-            <AlertCircle className="w-5 h-5 text-yellow-600" />
-            <span className="text-yellow-800 dark:text-yellow-200">
-              Add PDF files to start a lossless PDF re-save.
-            </span>
-          </div>
         </div>
       )}
     </div>

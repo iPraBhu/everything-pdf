@@ -1,6 +1,7 @@
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, FileText, Download, RefreshCw, Image, Plus, Trash2, RotateCw, Eye, Grid3x3, Layers, Type, Crop, Settings } from 'lucide-react'
-import { useAppStore, type PDFFile } from '../../state/store'
+import type { PDFFile } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import {
@@ -15,11 +16,10 @@ const ConvertToPDFTool: React.FC = () => {
   const [isDragOver, setIsDragOver] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
   const [errorMessage, setErrorMessage] = useState('')
-  const [result, setResult] = useState<PDFFile | null>(null)
   const [activeTab, setActiveTab] = useState<'files' | 'pages' | 'images' | 'text' | 'output'>('files')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<ConvertOptions>({
@@ -67,7 +67,6 @@ const ConvertToPDFTool: React.FC = () => {
 
   const handleFileSelect = async (files: FileList) => {
     if (isProcessing) return
-    setResult(null)
     const newFiles: InputFile[] = []
     const rejected: string[] = []
     
@@ -165,7 +164,6 @@ const ConvertToPDFTool: React.FC = () => {
 
     setIsProcessing(true)
     setErrorMessage('')
-    setResult(null)
     const jobId = `convert-to-pdf-${Date.now()}`
     
     try {
@@ -201,8 +199,7 @@ const ConvertToPDFTool: React.FC = () => {
         data: pdfContent
       }
 
-      addFile(pdfFile)
-      setResult(pdfFile)
+      publishResult(pdfFile)
 
       updateJob(jobId, {
         status: 'completed',
@@ -226,15 +223,6 @@ const ConvertToPDFTool: React.FC = () => {
     } finally {
       setIsProcessing(false)
     }
-  }
-
-  const downloadResult = (file: PDFFile) => {
-    const url = URL.createObjectURL(new Blob([new Uint8Array(file.data)], { type: 'application/pdf' }))
-    const link = document.createElement('a')
-    link.href = url
-    link.download = file.name
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -309,12 +297,6 @@ const ConvertToPDFTool: React.FC = () => {
         {/* Main Content */}
         <div className="flex-1 overflow-auto p-6 space-y-6">
           {errorMessage && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{errorMessage}</p>}
-          {result && (
-            <div className="flex flex-wrap items-center gap-3">
-              <p role="status">{result.name} is ready.</p>
-              <button type="button" className="btn btn-secondary" onClick={() => downloadResult(result)}>Download PDF</button>
-            </div>
-          )}
           {/* File Upload */}
           <div
             className={`relative border-2 border-dashed rounded-lg p-6 transition-colors ${

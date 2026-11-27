@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useEffect, useState, useRef } from 'react'
-import { Upload, Scissors, Download, RefreshCw, AlertCircle, Eye, Settings, Plus, X } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { Upload, Scissors, RefreshCw, Eye, Settings, Plus, X } from 'lucide-react'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { splitPdfByMaxSize, type SizeLimitedPdfPart } from '../../lib/splitBySize'
@@ -30,7 +31,7 @@ const SplitTool: React.FC = () => {
   const [sizeAnalysisError, setSizeAnalysisError] = useState('')
   
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   useEffect(() => {
@@ -96,7 +97,7 @@ const SplitTool: React.FC = () => {
     return () => { cancelled = true }
   }, [selectedFile])
 
-  const handleFileSelect = (file: File) => {
+  const loadFile = (file: File) => {
     if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
       setFileError('Choose a PDF file.')
       return
@@ -110,6 +111,8 @@ const SplitTool: React.FC = () => {
     setTotalPages(0)
     setSelectedFile(file)
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
@@ -261,7 +264,7 @@ const SplitTool: React.FC = () => {
           throw new Error(`Output ${i + 1} contains an unexpected number of pages.`)
         }
 
-        addFile({
+        publishResult({
           id: `${jobId}-${i}`,
           name: fileName,
           size: blob.size,
@@ -270,12 +273,6 @@ const SplitTool: React.FC = () => {
           lastModified: Date.now()
         })
 
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = fileName
-        a.click()
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       }
       
       // Update job status
@@ -301,30 +298,28 @@ const SplitTool: React.FC = () => {
   return (
     <div className="h-full flex flex-col">
       {/* Header */}
-      <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
+      <div className="tool-title-bar">
         <div className="flex items-center space-x-3">
           <div className="w-10 h-10 bg-green-100 dark:bg-green-900 rounded-lg flex items-center justify-center">
             <Scissors className="w-5 h-5 text-green-600 dark:text-green-400" />
           </div>
           <div>
             <h1 className="text-xl font-semibold text-gray-900 dark:text-white">Split PDF</h1>
-            <p className="text-sm text-gray-600 dark:text-gray-400">Split PDF into multiple files</p>
           </div>
         </div>
       </div>
 
-      <div className="flex-1 overflow-auto">
-        <div className="max-w-6xl mx-auto p-6">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+      <div className="tool-content mx-auto w-full max-w-6xl flex-1">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 lg:gap-6">
             {/* File Upload & Options */}
-            <div className="space-y-6">
+            <div className="min-w-0 space-y-4">
               {/* File Upload */}
-              <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-6">
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-4">Select PDF File</h3>
+              <div className="tool-section">
+                <h2 className="tool-section-title">Source PDF</h2>
                 
                 {!selectedFile ? (
                   <div
-                    className={`border-2 border-dashed rounded-lg p-8 text-center transition-colors ${
+                    className={`border-2 border-dashed rounded-lg p-4 text-center transition-colors sm:p-6 ${
                       isDragOver
                         ? 'border-blue-400 bg-blue-50 dark:bg-blue-900/20'
                         : 'border-gray-300 dark:border-gray-600'
@@ -333,19 +328,11 @@ const SplitTool: React.FC = () => {
                     onDragOver={handleDragOver}
                     onDragLeave={handleDragLeave}
                   >
-                    <Upload className="w-12 h-12 text-gray-400 mx-auto mb-4" />
-                    <p className="text-gray-600 dark:text-gray-400 mb-2">
-                      Drop your PDF file here or{' '}
-                      <button
-                        onClick={() => fileInputRef.current?.click()}
-                        className="text-blue-600 hover:text-blue-700 dark:text-blue-400"
-                      >
-                        browse
-                      </button>
-                    </p>
-                    <p className="text-sm text-gray-500 dark:text-gray-400">
-                      Supports PDF files up to 100MB
-                    </p>
+                    <button type="button" onClick={() => fileInputRef.current?.click()} className="btn btn-secondary">
+                      <Upload className="size-4" aria-hidden="true" />
+                      Choose PDF
+                    </button>
+                    <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">Or drop a PDF up to 100 MB.</p>
                     <input
                       ref={fileInputRef}
                       type="file"
@@ -357,11 +344,11 @@ const SplitTool: React.FC = () => {
                 ) : (
                   <div className="border border-gray-200 dark:border-gray-700 rounded-lg p-4">
                     <div className="flex items-center space-x-3">
-                      <div className="w-10 h-10 bg-red-100 dark:bg-red-900 rounded-lg flex items-center justify-center">
+                      <div className="w-10 h-10 shrink-0 bg-red-100 dark:bg-red-900 rounded-lg flex items-center justify-center">
                         <Scissors className="w-5 h-5 text-red-600 dark:text-red-400" />
                       </div>
-                      <div className="flex-1">
-                        <p className="font-medium text-gray-900 dark:text-white">{selectedFile.name}</p>
+                      <div className="min-w-0 flex-1">
+                        <p className="break-words font-medium text-gray-900 dark:text-white">{selectedFile.name}</p>
                         <p className="text-sm text-gray-600 dark:text-gray-400">
                           {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB • {totalPages} pages
                         </p>
@@ -369,9 +356,10 @@ const SplitTool: React.FC = () => {
                       <button
                         aria-label="Remove selected PDF"
                         onClick={() => { setSelectedFile(null); setFileError(''); setTotalPages(0); setPreview(null) }}
-                        className="text-gray-400 hover:text-red-600"
+                        type="button"
+                        className="btn btn-ghost size-11 shrink-0 p-0 hover:text-red-600"
                       >
-                        ×
+                        <X className="size-4" aria-hidden="true" />
                       </button>
                     </div>
                   </div>
@@ -380,20 +368,20 @@ const SplitTool: React.FC = () => {
               </div>
 
               {/* Split Options */}
-              <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-6">
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-4 flex items-center">
-                  <Settings className="w-5 h-5 mr-2" />
-                  Split Options
-                </h3>
+              <div className="tool-section">
+                <h2 className="tool-section-title">
+                  <Settings className="size-4" aria-hidden="true" />
+                  Split settings
+                </h2>
                 
                 <div className="space-y-6">
                   {/* Split Mode */}
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+                  <fieldset className="min-w-0">
+                    <legend className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
                       Split Mode
-                    </label>
-                    <div className="space-y-3">
-                      <label className="flex items-center">
+                    </legend>
+                    <div className="space-y-2">
+                      <label className="flex min-h-11 cursor-pointer items-center">
                         <input
                           type="radio"
                           name="splitMode"
@@ -408,7 +396,7 @@ const SplitTool: React.FC = () => {
                         </div>
                       </label>
                       
-                      <label className="flex items-center">
+                      <label className="flex min-h-11 cursor-pointer items-center">
                         <input
                           type="radio"
                           name="splitMode"
@@ -423,7 +411,7 @@ const SplitTool: React.FC = () => {
                         </div>
                       </label>
                       
-                      <label className="flex items-center">
+                      <label className="flex min-h-11 cursor-pointer items-center">
                         <input
                           type="radio"
                           name="splitMode"
@@ -438,7 +426,7 @@ const SplitTool: React.FC = () => {
                         </div>
                       </label>
                     </div>
-                  </div>
+                  </fieldset>
 
                   {/* Mode-specific options */}
                   {options.mode === 'pages' && (
@@ -454,7 +442,7 @@ const SplitTool: React.FC = () => {
                         aria-invalid={!!totalPages && invalidPageCount}
                         value={options.pagesPerFile}
                         onChange={(e) => setOptions({ ...options, pagesPerFile: parseInt(e.target.value) || 1 })}
-                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-green-500"
+                        className="input min-h-11"
                       />
                       {!!totalPages && invalidPageCount && (
                         <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">Enter 1 to {totalPages} pages per file.</p>
@@ -474,7 +462,7 @@ const SplitTool: React.FC = () => {
                         max="100"
                         value={options.maxFileSize}
                         onChange={(e) => setOptions({ ...options, maxFileSize: parseInt(e.target.value) || 10 })}
-                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-green-500"
+                        className="input min-h-11"
                       />
                     </div>
                   )}
@@ -487,9 +475,10 @@ const SplitTool: React.FC = () => {
                         </label>
                         <button
                           onClick={addCustomRange}
-                          className="text-sm text-green-600 hover:text-green-700 flex items-center"
+                          type="button"
+                          className="btn btn-ghost px-2"
                         >
-                          <Plus className="w-4 h-4 mr-1" />
+                          <Plus className="size-4" aria-hidden="true" />
                           Add Range
                         </button>
                       </div>
@@ -503,12 +492,13 @@ const SplitTool: React.FC = () => {
                               value={range}
                               onChange={(e) => updateCustomRange(index, e.target.value)}
                               placeholder="e.g., 1-5 or 10"
-                              className="flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-green-500"
+                              className="input min-h-11 min-w-0 flex-1"
                             />
                             <button
                               aria-label={`Remove page range ${index + 1}`}
                               onClick={() => removeCustomRange(index)}
-                              className="p-2 text-gray-400 hover:text-red-600"
+                              type="button"
+                              className="btn btn-ghost size-11 shrink-0 p-0 hover:text-red-600"
                             >
                               <X className="w-4 h-4" />
                             </button>
@@ -530,13 +520,14 @@ const SplitTool: React.FC = () => {
             </div>
 
             {/* Preview & Actions */}
-            <div className="space-y-6">
+            <div className="min-w-0">
               {/* Preview */}
-              <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-6">
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-4 flex items-center">
-                  <Eye className="w-5 h-5 mr-2" />
-                  Split Preview
-                </h3>
+              <div className="tool-section">
+                <h2 className="tool-section-title">
+                  <Eye className="size-4" aria-hidden="true" />
+                  Preview
+                </h2>
+                {!selectedFile && <p className="text-sm text-gray-600 dark:text-gray-400">Choose a PDF to preview its split ranges.</p>}
                 
                 <div className="space-y-4">
                   {/* Original Page Preview */}
@@ -588,41 +579,19 @@ const SplitTool: React.FC = () => {
                 </div>
               </div>
 
-              {/* Process Button */}
-              <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-6">
-                <button
-                  onClick={handleSplit}
-                  disabled={!selectedFile || invalidSplit || isProcessing || isSizeAnalyzing || (options.mode === 'size' && (!sizeSplitPlan || !!sizeAnalysisError))}
-                  className="w-full bg-green-600 hover:bg-green-700 disabled:bg-gray-400 text-white font-medium py-3 px-4 rounded-md transition-colors flex items-center justify-center"
-                >
-                  {isProcessing ? (
-                    <>
-                      <RefreshCw className="w-5 h-5 mr-2 animate-spin" />
-                      Splitting...
-                    </>
-                  ) : (
-                    <>
-                      <Download className="w-5 h-5 mr-2" />
-                      Split PDF
-                    </>
-                  )}
-                </button>
-
-                {!selectedFile && (
-                  <div className="mt-4 p-4 bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-700 rounded-md">
-                    <div className="flex">
-                      <AlertCircle className="w-5 h-5 text-yellow-400 mr-2 flex-shrink-0" />
-                      <p className="text-sm text-yellow-700 dark:text-yellow-300">
-                        Please select a PDF file to split.
-                      </p>
-                    </div>
-                  </div>
-                )}
-              </div>
             </div>
           </div>
-        </div>
       </div>
+      {selectedFile && (
+        <div className="tool-action-bar">
+          <button type="button" onClick={handleSplit}
+            disabled={invalidSplit || isProcessing || isSizeAnalyzing || (options.mode === 'size' && (!sizeSplitPlan || !!sizeAnalysisError))}
+            className="btn btn-primary">
+            {isProcessing ? <RefreshCw className="size-4 animate-spin" aria-hidden="true" /> : <Scissors className="size-4" aria-hidden="true" />}
+            {isProcessing ? 'Splitting...' : 'Split PDF'}
+          </button>
+        </div>
+      )}
     </div>
   )
 }

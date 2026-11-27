@@ -2,6 +2,7 @@ import { NavLink, Link } from 'react-router-dom'
 import { Home, LayoutGrid, PanelsTopLeft, CircleHelp, Moon, Sun, Monitor } from 'lucide-react'
 import { useTheme } from './ThemeProvider'
 import { BrandMark } from './BrandMark'
+import { SessionFilesPanel } from './SessionFilesPanel'
 
 const themeIcons = { light: Sun, dark: Moon, system: Monitor } as const
 
@@ -23,7 +24,7 @@ export function Navigation() {
       <div className="site-header-inner">
         <Link to="/" className="site-brand" aria-label="Everything PDF home">
           <BrandMark className="h-8 w-8 shrink-0" alt="" />
-          <span>Everything<span className="site-brand-accent">PDF</span></span>
+          <span className="max-[359px]:text-base">Everything<span className="site-brand-accent">PDF</span></span>
         </Link>
         <nav className="site-nav" aria-label="Main navigation">
           {navItems.map(({ name, path, icon: Icon }) => (
@@ -33,15 +34,18 @@ export function Navigation() {
             </NavLink>
           ))}
         </nav>
-        <button
-          type="button"
-          onClick={() => setTheme(nextTheme)}
-          className="btn btn-secondary site-theme-button"
-          aria-label={`Theme: ${theme}. Switch to ${nextTheme}`}
-          title={`Switch to ${nextTheme} theme`}
-        >
-          <ThemeIcon className="h-4 w-4" aria-hidden="true" />
-        </button>
+        <div className="col-start-2 row-start-1 flex items-center justify-self-end gap-1 sm:gap-2 md:col-start-3">
+          <SessionFilesPanel />
+          <button
+            type="button"
+            onClick={() => setTheme(nextTheme)}
+            className="btn btn-secondary size-11 shrink-0 p-0"
+            aria-label={`Theme: ${theme}. Switch to ${nextTheme}`}
+            title={`Switch to ${nextTheme} theme`}
+          >
+            <ThemeIcon className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </header>
   )

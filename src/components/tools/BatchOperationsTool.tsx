@@ -1,8 +1,10 @@
 import { useState } from 'react'
-import { downloadFile, formatFileSize, generateUniqueFilename, isValidPDFFile } from '../../lib/fileUtils'
+import { formatFileSize, generateUniqueFilename, isValidPDFFile } from '../../lib/fileUtils'
 import { workerManager } from '../../lib/workerManager'
 import { useJobsStore } from '../../state/jobs'
 import { useAppStore, type PDFFile } from '../../state/store'
+import { useToolFiles } from '../ToolFilesContext'
+import { usePublishToolResult } from '../ToolResultsContext'
 
 const operationLabels = {
   clockwise: 'Rotate all pages clockwise',
@@ -16,15 +18,21 @@ type QueueItem = {
   file: File
   status: 'queued' | 'running' | 'completed' | 'failed'
   detail?: string
-  output?: PDFFile
 }
 
 export default function BatchOperationsTool() {
+  const publishResult = usePublishToolResult()
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [steps, setSteps] = useState<Operation[]>([])
   const [operation, setOperation] = useState<Operation>('clockwise')
   const [running, setRunning] = useState(false)
   const [summary, setSummary] = useState('')
+
+  const loadFiles = (files: ArrayLike<File>) => {
+    const items = Array.from(files, file => ({ id: crypto.randomUUID(), file, status: 'queued' as const }))
+    setQueue(previous => [...previous, ...items])
+  }
+  const handleFileSelect = useToolFiles(loadFiles)
 
   const updateItem = (id: string, patch: Partial<QueueItem>) => {
     setQueue(previous => previous.map(item => item.id === id ? { ...item, ...patch } : item))
@@ -64,13 +72,13 @@ export default function BatchOperationsTool() {
 
           const outputPages = await workerManager.getPageCount(data)
           if (outputPages !== pageCount) throw new Error('The result has an unexpected page count.')
-          const { files, addFile } = useAppStore.getState()
+          const { files } = useAppStore.getState()
           const baseName = item.file.name.replace(/\.pdf$/i, '') || 'document'
           const name = generateUniqueFilename(`${baseName}_batch.pdf`, files.map(file => file.name))
           const output: PDFFile = { id: crypto.randomUUID(), name, size: data.byteLength, pageCount: outputPages,
             data, lastModified: Date.now() }
-          addFile(output)
-          updateItem(item.id, { status: 'completed', detail: `${name} (${formatFileSize(output.size)})`, output })
+          publishResult(output)
+          updateItem(item.id, { status: 'completed', detail: `${name} (${formatFileSize(output.size)})` })
           completed += 1
         } catch (error) {
           updateItem(item.id, { status: 'failed', detail: error instanceof Error ? error.message : 'Could not process this file.' })
@@ -119,14 +127,13 @@ export default function BatchOperationsTool() {
         <label className="block text-sm font-medium">
           Add PDFs
           <input className="input mt-1" type="file" accept=".pdf,application/pdf" multiple disabled={running} onChange={event => {
-            const files = Array.from(event.target.files ?? [])
-            setQueue(previous => [...previous, ...files.map(file => ({ id: crypto.randomUUID(), file, status: 'queued' as const }))])
+            if (event.target.files?.length) handleFileSelect(event.target.files)
             event.target.value = ''
           }} />
         </label>
         {queue.length > 0 && (
           <ul className="divide-y divide-[color:var(--line)]">
-            {queue.map(({ id, file, status, detail, output }) => (
+            {queue.map(({ id, file, status, detail }) => (
               <li key={id} className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
                 <div className="min-w-0 break-words">
                   <p className="font-medium">{file.name}</p>
@@ -134,7 +141,6 @@ export default function BatchOperationsTool() {
                   {detail && <p className={status === 'failed' ? 'text-red-700 dark:text-red-300' : 'text-[color:var(--ink-muted)]'}>{detail}</p>}
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {output && <button className="btn btn-secondary" type="button" onClick={() => downloadFile(output.data, output.name, 'application/pdf')}>Download {output.name}</button>}
                   <button className="btn btn-ghost" type="button" disabled={running} aria-label={`Remove ${file.name} from queue`} onClick={() => setQueue(queue.filter(item => item.id !== id))}>Remove</button>
                 </div>
               </li>

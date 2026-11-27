@@ -1,8 +1,9 @@
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, Droplets, RefreshCw, AlertCircle, Eye, Type, Settings, Download, Palette, Move, RotateCw, Layers, Plus, Trash2, Copy } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
+import { useToolFiles } from '../ToolFilesContext'
 
 interface WatermarkTemplate {
   id: string
@@ -151,7 +152,7 @@ const AdvancedWatermarkTool: React.FC = () => {
   const [preview, setPreview] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [watermarkConfig, setWatermarkConfig] = useState<WatermarkConfig>({
@@ -173,7 +174,7 @@ const AdvancedWatermarkTool: React.FC = () => {
     }
   })
 
-  const handleFileSelect = useCallback((files: FileList) => {
+  const loadFiles = useCallback((files: ArrayLike<File>) => {
     const pdfFiles = Array.from(files).filter(file => file.type === 'application/pdf')
     if (pdfFiles.length === 0) {
       alert('Please select PDF files only')
@@ -184,6 +185,7 @@ const AdvancedWatermarkTool: React.FC = () => {
       generatePreview(pdfFiles[0])
     }
   }, [preview])
+  const handleFileSelect = useToolFiles(loadFiles)
 
   const generatePreview = async (file: File) => {
     try {
@@ -329,7 +331,7 @@ const AdvancedWatermarkTool: React.FC = () => {
           data: result
         } as any
         
-        addFile(pdfFile)
+        publishResult(pdfFile)
         results.push(result)
       }
 

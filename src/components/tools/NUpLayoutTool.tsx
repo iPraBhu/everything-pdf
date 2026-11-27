@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, Grid3X3, RefreshCw, AlertCircle, Eye, Download, Settings, Layout, BookOpen, Printer, Maximize, RotateCw, Trash2, Copy, Layers, Move } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { getNUpCell } from '../../lib/nUpLayout'
@@ -90,7 +91,7 @@ const NUpLayoutTool: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'layout' | 'styling' | 'advanced'>('layout')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<NUpLayoutOptions>({
@@ -148,7 +149,7 @@ const NUpLayoutTool: React.FC = () => {
     }
   })
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       alert('Please select a PDF file')
       return
@@ -159,6 +160,8 @@ const NUpLayoutTool: React.FC = () => {
     await generatePreview(file)
     await getTotalPages(file)
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const generatePreview = async (file: File) => {
     try {
@@ -335,7 +338,7 @@ const NUpLayoutTool: React.FC = () => {
         data: result
       } as any
       
-      addFile(pdfFile)
+      publishResult(pdfFile)
 
       updateJob(jobId, {
         status: 'completed',

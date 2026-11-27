@@ -1,11 +1,12 @@
 import React, { useState, useRef } from 'react'
 import { Upload, Merge, RefreshCw, AlertCircle, X, ArrowUp, ArrowDown, Zap, FileText } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { globalBatchProcessor } from '../../lib/batchProcessor'
 import type { PDFFile } from '../../state/store'
-import { downloadFile, formatFileSize, isValidPDFFile } from '../../lib/fileUtils'
+import { formatFileSize, isValidPDFFile } from '../../lib/fileUtils'
+import { useToolFiles } from '../ToolFilesContext'
 
 interface FileWithPreview {
   file: File
@@ -25,13 +26,12 @@ const EnhancedMergeTool: React.FC = () => {
   const [isProcessing, setIsProcessing] = useState(false)
   const [isLoadingFiles, setIsLoadingFiles] = useState(false)
   const [error, setError] = useState('')
-  const [mergedResult, setMergedResult] = useState<PDFFile | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
-  const handleFileSelect = async (files: FileList) => {
+  const loadFiles = async (files: ArrayLike<File>) => {
     if (isLoadingFiles || isProcessing) return
     setError('')
     setIsLoadingFiles(true)
@@ -69,6 +69,8 @@ const EnhancedMergeTool: React.FC = () => {
       setIsLoadingFiles(false)
     }
   }
+
+  const handleFileSelect = useToolFiles(loadFiles)
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
@@ -120,12 +122,10 @@ const EnhancedMergeTool: React.FC = () => {
     const result: PDFFile = {
       id: `${jobId}-output`, name: 'merged.pdf', data, size: data.byteLength, pageCount, lastModified: Date.now()
     }
-    addFile(result)
-    setMergedResult(result)
+    publishResult(result)
     updateJob(jobId, {
       status: 'completed', progress: { current: 100, total: 100, message: 'Completed' }, endTime: Date.now()
     })
-    return result
   }
 
   const handleMerge = async (batch: boolean) => {
@@ -159,8 +159,7 @@ const EnhancedMergeTool: React.FC = () => {
     try {
       const inputs = await Promise.all(files.map(async file => new Uint8Array(await file.arrayBuffer())))
       const data = await workerManager.mergePDFs(inputs)
-      const result = await saveMergeResult(data, jobId)
-      downloadFile(result.data, result.name, 'application/pdf')
+      await saveMergeResult(data, jobId)
       setSelectedFiles([])
     } catch (error) {
       failMerge(error)
@@ -299,7 +298,7 @@ const EnhancedMergeTool: React.FC = () => {
               ) : (
                 <Merge className="w-5 h-5" />
               )}
-              {isProcessing ? 'Merging...' : 'Merge & Download'}
+              {isProcessing ? 'Merging...' : 'Merge PDFs'}
             </button>
             
             <button
@@ -313,21 +312,6 @@ const EnhancedMergeTool: React.FC = () => {
           </div>
 
         </>
-      )}
-
-      {mergedResult && (
-        <div className="mt-4 p-4 bg-green-50 dark:bg-green-900 rounded-lg border border-green-200 dark:border-green-700">
-          <p role="status" className="text-green-800 dark:text-green-200">
-            Saved {mergedResult.name} ({mergedResult.pageCount} pages, {formatFileSize(mergedResult.size)}).
-          </p>
-          <button
-            type="button"
-            onClick={() => downloadFile(mergedResult.data, mergedResult.name, 'application/pdf')}
-            className="mt-2 text-sm underline text-green-800 dark:text-green-200"
-          >
-            Download merged PDF
-          </button>
-        </div>
       )}
 
       {selectedFiles.length > 0 && selectedFiles.length < 2 && (

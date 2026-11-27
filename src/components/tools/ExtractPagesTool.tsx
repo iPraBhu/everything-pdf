@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef } from 'react'
 import { Upload, FileText, Download, Settings, Eye, AlertCircle, RefreshCw, Scissors } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 
@@ -30,16 +31,18 @@ const ExtractPagesTool: React.FC = () => {
   const [extractedCount, setExtractedCount] = useState<number>(0)
   
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type === 'application/pdf') {
       setSelectedFile(file)
       await generatePreview(file)
       await getTotalPages(file)
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const generatePreview = async (file: File) => {
     try {
@@ -256,25 +259,16 @@ const ExtractPagesTool: React.FC = () => {
           const pageIndex = pagesToExtract[i]
           const result = await workerManager.extractPages(uint8Array, [pageIndex])
           
-          const blob = new Blob([new Uint8Array(result)], { type: 'application/pdf' })
           const fileName = selectedFile.name.replace(/\.pdf$/i, `_page_${pageIndex + 1}.pdf`)
           
-          addFile({
+          publishResult({
             id: `extract-page-${pageIndex}-${Date.now()}`,
             name: fileName,
-            size: blob.size,
+            size: result.byteLength,
             pageCount: await workerManager.getPageCount(result),
-            data: new Uint8Array(await blob.arrayBuffer()),
+            data: result,
             lastModified: Date.now()
           })
-          
-          // Download the file
-          const url = URL.createObjectURL(blob)
-          const a = document.createElement('a')
-          a.href = url
-          a.download = fileName
-          a.click()
-          URL.revokeObjectURL(url)
           
           // Update progress
           updateJob(jobId, {
@@ -289,25 +283,16 @@ const ExtractPagesTool: React.FC = () => {
         // Extract all pages as single PDF
         const result = await workerManager.extractPages(uint8Array, pagesToExtract)
         
-        const blob = new Blob([new Uint8Array(result)], { type: 'application/pdf' })
         const fileName = selectedFile.name.replace(/\.pdf$/i, '_extracted.pdf')
         
-        addFile({
+        publishResult({
           id: `extract-${Date.now()}`,
           name: fileName,
-          size: blob.size,
+          size: result.byteLength,
           pageCount: await workerManager.getPageCount(result),
-          data: new Uint8Array(await blob.arrayBuffer()),
+          data: result,
           lastModified: Date.now()
         })
-        
-        // Download the file
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = fileName
-        a.click()
-        URL.revokeObjectURL(url)
       }
       
       // Update job status

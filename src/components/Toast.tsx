@@ -86,46 +86,40 @@ function ToastItem({ toast, onDismiss }: { toast: ToastMessage; onDismiss: () =>
   }
   
   const colors = {
-    success: 'bg-green-50 dark:bg-green-900/20 border-green-200 dark:border-green-800 text-green-800 dark:text-green-300',
-    error: 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800 text-red-800 dark:text-red-300',
-    warning: 'bg-yellow-50 dark:bg-yellow-900/20 border-yellow-200 dark:border-yellow-800 text-yellow-800 dark:text-yellow-300',
-    info: 'bg-blue-50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300'
+    success: 'bg-green-50 dark:bg-green-950 border-green-200 dark:border-green-800 text-green-800 dark:text-green-300',
+    error: 'bg-red-50 dark:bg-red-950 border-red-200 dark:border-red-800 text-red-800 dark:text-red-300',
+    warning: 'bg-yellow-50 dark:bg-yellow-950 border-yellow-200 dark:border-yellow-800 text-yellow-800 dark:text-yellow-300',
+    info: 'bg-blue-50 dark:bg-blue-950 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300'
   }
   
   const Icon = icons[toast.type]
   
   return (
-    <div className={`max-w-sm w-full border rounded-lg shadow-lg p-4 ${colors[toast.type]}`}>
-      <div className="flex items-start">
-        <div className="flex-shrink-0">
-          <Icon className="h-5 w-5" />
+    <div className={`pointer-events-auto flex w-full items-start gap-2 rounded-xl border py-2 pl-3 pr-2 shadow-lg ${colors[toast.type]}`}>
+      <Icon aria-hidden="true" className="mt-1.5 h-4 w-4 shrink-0" />
+      <div className="min-w-0 flex-1 py-0.5">
+        <div role={toast.type === 'error' ? 'alert' : 'status'} className="break-words text-sm leading-5">
+          <p className="font-semibold">{toast.title}</p>
+          {toast.message && <p className="mt-0.5">{toast.message}</p>}
         </div>
-        <div className="ml-3 w-0 flex-1">
-          <p className="text-sm font-medium">{toast.title}</p>
-          {toast.message && (
-            <p className="mt-1 text-sm opacity-80">{toast.message}</p>
-          )}
-          {toast.action && (
-            <div className="mt-2">
-              <button
-                onClick={toast.action.onClick}
-                className="text-sm font-medium underline hover:no-underline"
-              >
-                {toast.action.label}
-              </button>
-            </div>
-          )}
-        </div>
-        <div className="ml-4 flex-shrink-0 flex">
+        {toast.action && (
           <button
-            onClick={onDismiss}
-            className="inline-flex rounded-md hover:opacity-75 focus:outline-none focus:ring-2 focus:ring-offset-2"
+            type="button"
+            onClick={toast.action.onClick}
+            className="inline-flex min-h-11 items-center rounded-md text-sm font-medium underline hover:no-underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
           >
-            <span className="sr-only">Close</span>
-            <X className="h-4 w-4" />
+            {toast.action.label}
           </button>
-        </div>
+        )}
       </div>
+      <button
+        type="button"
+        aria-label="Dismiss notification"
+        onClick={onDismiss}
+        className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md hover:bg-black/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 dark:hover:bg-white/10"
+      >
+        <X aria-hidden="true" className="h-4 w-4" />
+      </button>
     </div>
   )
 }
@@ -148,7 +142,7 @@ export function Toast() {
   if (toasts.length === 0) return null
   
   return (
-    <div className="fixed top-4 right-4 z-50 space-y-2">
+    <div className="pointer-events-none fixed inset-x-3 top-[7.75rem] z-50 flex flex-col gap-2 sm:left-auto sm:right-4 sm:w-[22rem] md:top-20">
       {toasts.map((toast) => (
         <ToastItem
           key={toast.id}

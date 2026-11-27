@@ -1,16 +1,26 @@
 import { useState } from 'react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { workerManager } from '../../lib/workerManager'
+import { useToolFile } from '../ToolFilesContext'
 
 function PdfCleanupTool({ kind }: { kind: 'annotations' | 'blank' }) {
-  const addFile = useAppStore(state => state.addFile)
+  const publishResult = usePublishToolResult()
   const [source, setSource] = useState<File | null>(null)
   const [analysis, setAnalysis] = useState<{ data: Uint8Array; count: number; candidates: number[] } | null>(null)
   const [selectedPages, setSelectedPages] = useState<number[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [result, setResult] = useState<{ file: File; removed: number } | null>(null)
+  const [result, setResult] = useState<{ removed: number } | null>(null)
   const isBlank = kind === 'blank'
+
+  const loadFile = (file: File) => {
+    setSource(file)
+    setAnalysis(null)
+    setSelectedPages([])
+    setResult(null)
+    setError('')
+  }
+  const handleFileSelect = useToolFile(loadFile)
 
   const run = async () => {
     if (!source || busy) return
@@ -31,24 +41,13 @@ function PdfCleanupTool({ kind }: { kind: 'annotations' | 'blank' }) {
       const outputCount = await workerManager.getPageCount(output)
       const suffix = isBlank ? 'without-blank-pages' : 'without-annotations'
       const name = `${source.name.replace(/\.pdf$/i, '')}-${suffix}.pdf`
-      const file = new File([new Uint8Array(output)], name, { type: 'application/pdf' })
-      addFile({ id: crypto.randomUUID(), name, size: file.size, pageCount: outputCount, data: output, lastModified: file.lastModified })
-      setResult({ file, removed: count - outputCount })
+      publishResult({ id: crypto.randomUUID(), name, size: output.byteLength, pageCount: outputCount, data: output, lastModified: Date.now() })
+      setResult({ removed: count - outputCount })
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'The PDF could not be processed.')
     } finally {
       setBusy(false)
     }
-  }
-
-  const download = () => {
-    if (!result) return
-    const url = URL.createObjectURL(result.file)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = result.file.name
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const invalidSelection = isBlank && analysis && (!selectedPages.length || selectedPages.length >= analysis.count)
@@ -63,14 +62,13 @@ function PdfCleanupTool({ kind }: { kind: 'annotations' | 'blank' }) {
       </p>
       <label className="block max-w-xl text-sm font-semibold">
         PDF file
-        <input type="file" accept="application/pdf,.pdf" disabled={busy} className="input mt-2" onChange={event => {
-          setSource(event.target.files?.[0] ?? null)
-          setAnalysis(null)
-          setSelectedPages([])
-          setResult(null)
-          setError('')
+        <input type="file" accept="application/pdf,.pdf" disabled={busy} className="input mt-2"
+          aria-describedby={source ? 'cleanup-source' : undefined} onChange={event => {
+          const file = event.target.files?.[0]
+          if (file) handleFileSelect(file)
         }} />
       </label>
+      {source && <p id="cleanup-source" className="break-words text-sm text-[color:var(--ink-muted)]">Selected PDF: {source.name}</p>}
       {analysis && (analysis.candidates.length ? (
         <fieldset className="max-w-xl space-y-2 rounded-xl border border-[color:var(--line)] p-4" disabled={busy}>
           <legend className="px-2 font-semibold">Pages to remove</legend>
@@ -95,7 +93,6 @@ function PdfCleanupTool({ kind }: { kind: 'annotations' | 'blank' }) {
       </button>
       {result && <div className="flex flex-wrap items-center gap-3">
         <p role="status">{isBlank ? `Removed ${result.removed} ${result.removed === 1 ? 'page' : 'pages'}.` : 'Annotations removed.'}</p>
-        <button type="button" className="btn btn-secondary" onClick={download}>Download PDF</button>
       </div>}
     </section>
   )

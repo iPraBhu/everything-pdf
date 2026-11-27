@@ -1,6 +1,9 @@
 import { useState, type FormEvent } from 'react'
-import { downloadFile, isValidPDFFile } from '../../lib/fileUtils'
+import { getDocument } from 'pdfjs-dist'
+import { isValidPDFFile } from '../../lib/fileUtils'
 import { processPdfSecurity, type PdfPermissions } from '../../lib/pdfSecurity'
+import { useToolFile } from '../ToolFilesContext'
+import { usePublishToolResult } from '../ToolResultsContext'
 
 const modes = {
   encrypt: {
@@ -26,6 +29,7 @@ const modes = {
 const defaultPermissions: PdfPermissions = { printing: 'full', modify: 'all', extract: true }
 
 function PdfSecurityTool({ mode }: { mode: keyof typeof modes }) {
+  const publishResult = usePublishToolResult()
   const [source, setSource] = useState<File | null>(null)
   const [password, setPassword] = useState('')
   const [userPassword, setUserPassword] = useState('')
@@ -33,13 +37,20 @@ function PdfSecurityTool({ mode }: { mode: keyof typeof modes }) {
   const [permissions, setPermissions] = useState(defaultPermissions)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [result, setResult] = useState<{ data: Uint8Array; name: string } | null>(null)
   const settings = modes[mode]
+
+  const loadFile = (file: File) => {
+    setSource(file)
+    setPassword('')
+    setUserPassword('')
+    setOwnerPassword('')
+    setError('')
+  }
+  const handleFileSelect = useToolFile(loadFile)
 
   const process = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!source || busy) return
-    setResult(null)
     setError('')
     if (!isValidPDFFile(source)) {
       setError('Choose a PDF file.')
@@ -57,7 +68,23 @@ function PdfSecurityTool({ mode }: { mode: keyof typeof modes }) {
         : mode === 'encrypt'
           ? { mode, userPassword, ownerPassword, permissions }
           : { mode, password, userPassword, ownerPassword, permissions })
-      setResult({ data, name: `${source.name.replace(/\.pdf$/i, '')}-${settings.suffix}.pdf` })
+      const requiresPassword = mode !== 'decrypt'
+      const task = getDocument({ data: data.slice(), password: requiresPassword ? userPassword : undefined })
+      let pageCount: number
+      try {
+        pageCount = (await task.promise).numPages
+      } finally {
+        await task.destroy()
+      }
+      publishResult({
+        id: crypto.randomUUID(),
+        name: `${source.name.replace(/\.pdf$/i, '')}-${settings.suffix}.pdf`,
+        data,
+        size: data.byteLength,
+        pageCount,
+        lastModified: Date.now(),
+        requiresPassword
+      })
       setPassword('')
       setUserPassword('')
       setOwnerPassword('')
@@ -78,15 +105,13 @@ function PdfSecurityTool({ mode }: { mode: keyof typeof modes }) {
         <fieldset className="space-y-4" disabled={busy}>
           <label className="block text-sm font-semibold">
             PDF file
-            <input type="file" accept="application/pdf,.pdf" required className="input mt-2" onChange={event => {
-              setSource(event.target.files?.[0] ?? null)
-              setPassword('')
-              setUserPassword('')
-              setOwnerPassword('')
-              setResult(null)
-              setError('')
+            <input type="file" accept="application/pdf,.pdf" required={!source} className="input mt-2"
+              aria-describedby={source ? 'security-source' : undefined} onChange={event => {
+              const file = event.target.files?.[0]
+              if (file) handleFileSelect(file)
             }} />
           </label>
+          {source && <p id="security-source" className="break-words text-sm text-[color:var(--ink-muted)]">Selected PDF: {source.name}</p>}
           {mode !== 'encrypt' && (
             <label className="block text-sm font-semibold">
               {mode === 'permissions' ? 'Current owner password' : 'PDF password'}
@@ -156,12 +181,6 @@ function PdfSecurityTool({ mode }: { mode: keyof typeof modes }) {
       </form>
       {busy && <p role="status">Processing PDF...</p>}
       {error && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{error}</p>}
-      {result && <div className="flex flex-wrap items-center gap-3">
-        <p role="status">{result.name} is ready to download.</p>
-        <button type="button" className="btn btn-secondary" onClick={() => downloadFile(result.data, result.name, 'application/pdf')}>
-          Download PDF
-        </button>
-      </div>}
     </section>
   )
 }

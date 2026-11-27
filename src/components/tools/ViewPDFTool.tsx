@@ -1,3 +1,4 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useCallback, useEffect } from 'react'
 import { Upload, Eye, ZoomIn, ZoomOut, RotateCw, Download, ChevronLeft, ChevronRight, Maximize2, Minimize2, Search, FileText, Info, Layers, Navigation, AlertCircle } from 'lucide-react'
 import { useAppStore } from '../../state/store'
@@ -39,7 +40,7 @@ const ViewPDFTool: React.FC = () => {
 
   const { addFile } = useAppStore()
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       setError('Please select a PDF file')
       return
@@ -75,6 +76,8 @@ const ViewPDFTool: React.FC = () => {
       setIsLoading(false)
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const generateThumbnails = async (doc: any) => {
     try {

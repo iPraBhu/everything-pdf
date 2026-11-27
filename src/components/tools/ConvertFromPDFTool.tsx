@@ -1,3 +1,4 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, Image, RefreshCw, AlertCircle, Eye, Download, Trash2, FileImage } from 'lucide-react'
 import { useJobsStore } from '../../state/jobs'
@@ -61,7 +62,7 @@ const ConvertFromPDFTool: React.FC = () => {
     { value: 600, name: '600 DPI', description: 'Professional (large files)' }
   ]
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (isProcessing) return
     const request = ++fileRequest.current
     setErrorMessage('')
@@ -102,6 +103,8 @@ const ConvertFromPDFTool: React.FC = () => {
       }
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const range = options.pageRange.enabled ? options.pageRange : { start: 1, end: totalPages }
   const validRange = Number.isInteger(range.start) && Number.isInteger(range.end) &&

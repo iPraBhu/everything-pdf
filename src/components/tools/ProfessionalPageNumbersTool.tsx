@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef } from 'react'
 import { Upload, Hash, RefreshCw, AlertCircle, Eye, Zap, AlignCenter, AlignLeft, AlignRight, Settings, Download, Trash2 } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { buildPageNumberWorkerOptions, type PageNumberConfig } from '../../lib/pageNumbers'
@@ -36,7 +37,7 @@ const ProfessionalPageNumbersTool: React.FC = () => {
   const [preview, setPreview] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [config, setConfig] = useState<PageNumberConfig>({
@@ -73,7 +74,7 @@ const ProfessionalPageNumbersTool: React.FC = () => {
     }
   })
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       alert('Please select a PDF file')
       return
@@ -84,6 +85,8 @@ const ProfessionalPageNumbersTool: React.FC = () => {
     await generatePreview(file)
     await getTotalPages(file)
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const generatePreview = async (file: File) => {
     try {
@@ -237,7 +240,7 @@ const ProfessionalPageNumbersTool: React.FC = () => {
         data: result
       } as any
       
-      addFile(pdfFile)
+      publishResult(pdfFile)
 
       updateJob(jobId, {
         status: 'completed',

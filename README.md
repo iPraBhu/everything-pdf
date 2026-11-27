@@ -202,10 +202,20 @@ For phone-sized checks across two engines, install Chrome and run
 `node node_modules/playwright-core/cli.js install webkit`, then
 `npm run test:tools -- --build --mobile`.
 
-The mobile suite opens a PDF, reorders its pages, and checks the downloaded
-file in Chrome with a Pixel 7 profile and WebKit with an iPhone 13 profile.
-For a physical-device check, repeat that flow in Android Chrome and iPhone
-Safari, then reopen the exported file from the phone's Downloads or Files app.
+The mobile suite verifies PDF upload, page reorder, Split, handoff to
+Compress, and download in Chrome with a Pixel 7 profile and WebKit with an
+iPhone 13 profile.
+
+For physical-device verification, open the site in Android Chrome and iPhone
+Safari and repeat these steps using a two-page PDF with distinct pages:
+
+1. Open Files, add the PDF from the system picker, and close the panel.
+2. Open Split PDF, export page two, then choose Use in another tool.
+3. Open Compress PDF and confirm the split output is the only source.
+4. Compress and download the result. Reopen it in Downloads or Files and
+   check that it contains page two.
+5. Open the site's Files panel, confirm the original is still present, and
+   remove and undo removal of the split output.
 
 ### 🎯 **Contribution Areas**
 - 🐛 Bug fixes and improvements

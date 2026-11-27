@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, RotateCw, RefreshCw, AlertCircle, Eye, Download, RotateCcw, Square, Trash2 } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 
@@ -20,7 +21,7 @@ const RotatePagesTool: React.FC = () => {
   const [pagePreview, setPagePreview] = useState<{ [key: number]: string }>({})
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<RotateOptions>({
@@ -30,7 +31,7 @@ const RotatePagesTool: React.FC = () => {
     specificPages: '1,3,5'
   })
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       alert('Please select a PDF file')
       return
@@ -42,6 +43,8 @@ const RotatePagesTool: React.FC = () => {
     await generatePreview(file)
     await getTotalPages(file)
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const generatePreview = async (file: File) => {
     try {
@@ -213,7 +216,7 @@ const RotatePagesTool: React.FC = () => {
         data: result
       } as any
       
-      addFile(pdfFile)
+      publishResult(pdfFile)
 
       updateJob(jobId, {
         status: 'completed',

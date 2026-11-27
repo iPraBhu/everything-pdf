@@ -14,10 +14,11 @@ import { useAppStore } from '../state/store'
 import { fileToUint8Array, formatFileSize } from '../lib/fileUtils'
 import { loadPDFDocument, getPageThumbnail } from '../lib/pdf'
 import type { PDFFile } from '../state/store'
+import { RemoveSessionFileButton } from '../components/RemoveSessionFileButton'
 
 export function Home() {
   const navigate = useNavigate()
-  const { addFile, files, setActiveFile } = useAppStore()
+  const { addFile, files, removeFile, setActiveFile } = useAppStore()
   const [uploadErrors, setUploadErrors] = useState<string[]>([])
   const [uploadStatus, setUploadStatus] = useState('')
   const [isLoading, setIsLoading] = useState(false)
@@ -44,9 +45,11 @@ export function Home() {
               pageCount: doc.numPages,
               data,
               lastModified: file.lastModified,
-              thumbnail
+              thumbnail,
+              isUpload: true
             }
             addFile(pdfFile)
+            if (!loaded) setActiveFile(pdfFile.id)
             loaded += 1
           } finally {
             await doc.destroy()
@@ -60,7 +63,7 @@ export function Home() {
     } finally {
       setIsLoading(false)
     }
-  }, [addFile])
+  }, [addFile, setActiveFile])
 
   const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
     onDrop,
@@ -103,19 +106,60 @@ export function Home() {
             </button>
             <div className="home-privacy"><LockKeyhole className="h-3.5 w-3.5" aria-hidden="true" /> Processed on this device</div>
           </div>
-          <p role="status" className="home-upload-status">{isLoading ? 'Opening PDFs...' : uploadStatus}</p>
+          <p role="status" className="home-upload-status [overflow-wrap:anywhere]">{isLoading ? 'Opening PDFs...' : uploadStatus}</p>
           {uploadErrors.length > 0 && (
-            <ul role="alert" className="mt-3 space-y-1 rounded-lg border border-red-300 bg-white p-3 text-sm text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200">
+            <ul role="alert" className="mt-2 space-y-1 rounded-lg border border-red-300 bg-white px-3 py-2 text-sm text-red-800 [overflow-wrap:anywhere] dark:border-red-800 dark:bg-red-950 dark:text-red-200">
               {uploadErrors.map((message, index) => <li key={index}>{message}</li>)}
             </ul>
           )}
-          {uploadStatus && (
+          {files.length > 0 && (
             <button onClick={() => navigate('/editor')} className="btn btn-secondary mt-3">
               Open in editor <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </button>
           )}
         </div>
       </section>
+
+      {files.length > 0 && (
+        <section className="card mt-8 p-5 sm:p-6">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-3xl text-[color:var(--ink)]">Session files</h2>
+            </div>
+            <button onClick={() => navigate('/editor')} className="btn btn-secondary">
+              Open editor
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          </div>
+
+          <p className="mb-4 text-sm text-[color:var(--ink-muted)]">
+            {stats.map(item => `${item.value} ${item.label.toLowerCase()}`).join(' / ')}
+          </p>
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {files.map((file) => (
+              <div key={file.id} className="card flex min-w-0 items-center gap-1 p-2">
+                <button type="button"
+                  onClick={() => { setActiveFile(file.id); navigate('/editor') }}
+                  className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg p-2 text-left hover:bg-[color:var(--surface-muted)]">
+                  {file.thumbnail ? (
+                    <img src={file.thumbnail} alt="" className="h-10 w-8 shrink-0 rounded border object-cover" />
+                  ) : (
+                    <FileText className="size-5 shrink-0 text-[color:var(--accent)]" aria-hidden="true" />
+                  )}
+                  <span className="min-w-0">
+                    <span className="block truncate text-sm font-semibold text-[color:var(--ink)]">{file.name}</span>
+                    <span className="mt-0.5 block text-xs text-[color:var(--ink-muted)]">{file.pageCount} {file.pageCount === 1 ? 'page' : 'pages'} / {formatFileSize(file.size)}</span>
+                  </span>
+                </button>
+                <RemoveSessionFileButton name={file.name} onRemove={() => {
+                  removeFile(file.id)
+                  setUploadStatus(`Removed ${file.name} from the session.`)
+                }} />
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       <section className="home-actions" aria-labelledby="common-tools">
         <div className="home-section-heading">
@@ -140,54 +184,6 @@ export function Home() {
           ))}
         </div>
       </section>
-
-      {files.length > 0 && (
-        <section className="card mt-8 p-5 sm:p-6">
-          <div className="mb-5 flex items-center justify-between gap-4">
-            <div>
-              <h2 className="text-3xl text-[color:var(--ink)]">Session files</h2>
-            </div>
-            <button onClick={() => navigate('/editor')} className="btn btn-secondary">
-              Open editor
-              <ArrowRight className="h-4 w-4" />
-            </button>
-          </div>
-
-          <p className="mb-4 text-sm text-[color:var(--ink-muted)]">
-            {stats.map(item => `${item.value} ${item.label.toLowerCase()}`).join(' / ')}
-          </p>
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {files.slice(0, 6).map((file) => (
-              <button
-                key={file.id}
-                onClick={() => { setActiveFile(file.id); navigate('/editor') }}
-                className="card flex items-center gap-4 p-4 text-left transition hover:-translate-y-1"
-              >
-                {file.thumbnail ? (
-                  <img
-                    src={file.thumbnail}
-                    alt={file.name}
-                    className="h-20 w-16 rounded-[16px] border border-[color:var(--line)] object-cover shadow-sm"
-                  />
-                ) : (
-                  <div className="flex h-20 w-16 items-center justify-center rounded-[16px] border border-[color:var(--line)] bg-[color:var(--bg-elevated)]">
-                    <FileText className="h-6 w-6 text-[color:var(--accent)]" />
-                  </div>
-                )}
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-base font-semibold text-[color:var(--ink)]">{file.name}</div>
-                  <div className="mt-1 text-sm text-[color:var(--ink-muted)]">
-                    {file.pageCount} pages
-                  </div>
-                  <div className="mt-3 inline-flex rounded-full border border-[color:var(--line)] px-3 py-1 text-xs uppercase tracking-[0.22em] text-[color:var(--ink-muted)]">
-                    {formatFileSize(file.size)}
-                  </div>
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
     </div>
   )
 }

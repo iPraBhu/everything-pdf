@@ -139,7 +139,7 @@ async function checkSplitUploadAndDownload(browser, port) {
   page.setDefaultTimeout(15_000)
   try {
     await page.goto(`${getBaseUrl(port)}/tools?tool=split`)
-    const upload = page.locator('input[type="file"]')
+    const upload = page.locator('.tool-workbench input[type="file"]')
     await upload.setInputFiles({ name: 'broken.pdf', mimeType: 'application/pdf', buffer: Buffer.from('invalid') })
     await page.getByRole('alert').filter({ hasText: 'Could not open this PDF' }).waitFor()
     await page.getByRole('button', { name: 'Remove selected PDF' }).click()
@@ -149,7 +149,7 @@ async function checkSplitUploadAndDownload(browser, port) {
     source.addPage([300, 400])
     source.addPage([400, 500])
     await upload.setInputFiles({ name: 'source.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await source.save()) })
-    await page.getByText(/3 pages/).first().waitFor()
+    await page.locator('.tool-workbench').getByText(/3 pages/).first().waitFor()
     await page.getByRole('radio', { name: /Custom Ranges/ }).check()
     const range = page.getByRole('textbox', { name: 'Page range 1' })
     const split = page.getByRole('button', { name: 'Split PDF', exact: true })
@@ -158,7 +158,11 @@ async function checkSplitUploadAndDownload(browser, port) {
     assert(await split.isDisabled(), 'Invalid page ranges must block export.')
     await range.fill('2-3')
     await page.getByText('File 1: Pages 2-3').waitFor()
-    const [download] = await Promise.all([page.waitForEvent('download'), split.click()])
+    await split.click()
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('region', { name: 'Results' }).getByRole('button', { name: 'Download', exact: true }).click()
+    ])
     const output = await PDFDocument.load(readFileSync(await download.path()))
     assert.deepEqual(output.getPages().map(pdfPage => pdfPage.getWidth()), [300, 400])
     console.log('PASS split UI - Recovered from an unreadable upload, rejected an invalid range, and downloaded pages 2-3.')
@@ -186,7 +190,7 @@ async function checkAdvancedExtractionPreview(browser, port) {
     source.catalog.set(PDFName.of('Outlines'), root)
 
     await page.goto(`${getBaseUrl(port)}/tools?tool=advanced-extract`)
-    await page.locator('input[type="file"]').setInputFiles({
+    await page.locator('.tool-workbench input[type="file"]').setInputFiles({
       name: 'sections.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await source.save())
     })
     await page.getByRole('checkbox', { name: 'Use blank pages as separators' }).check()
@@ -195,6 +199,135 @@ async function checkAdvancedExtractionPreview(browser, port) {
     await preview.getByText('Chapter 2', { exact: true }).waitFor()
     await preview.getByText('After blank page 4', { exact: true }).waitFor()
     console.log('PASS advanced extraction UI - Combined bookmark, chapter, and blank-page separators.')
+  } finally {
+    await page.close()
+  }
+}
+
+async function checkSharedToolFiles(browser, port) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+  page.setDefaultTimeout(20_000)
+  try {
+    const first = await PDFDocument.create()
+    first.addPage([200, 300])
+    const second = await PDFDocument.create()
+    second.addPage([250, 300])
+    second.addPage([300, 300])
+    await page.goto(getBaseUrl(port))
+    await page.getByLabel('PDF files').setInputFiles([
+      { name: 'first.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await first.save()) },
+      { name: 'second.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await second.save()) }
+    ])
+    await page.getByRole('status').filter({ hasText: '2 PDF files added' }).waitFor()
+    await page.getByRole('button', { name: /Split PDF/ }).click()
+    const split = page.locator('.tool-workbench')
+    await split.getByText('first.pdf', { exact: true }).waitFor()
+    await page.getByLabel('Session PDF').selectOption({ label: 'second.pdf' })
+    await split.getByText('second.pdf', { exact: true }).waitFor()
+    await split.getByText(/2 pages/).first().waitFor()
+
+    await page.getByRole('button', { name: 'Browse PDF tools' }).click()
+    await page.getByRole('button', { name: /Merge PDFs/ }).click()
+    const merge = page.locator('.tool-workbench')
+    await merge.getByRole('button', { name: 'Remove first.pdf', exact: true }).waitFor()
+    await merge.getByRole('button', { name: 'Remove second.pdf', exact: true }).waitFor()
+    await page.getByText('Session files (2)', { exact: true }).click()
+    await page.getByRole('button', { name: 'Remove second.pdf from session' }).click()
+    await merge.getByRole('button', { name: 'Remove second.pdf', exact: true }).waitFor({ state: 'detached' })
+    await merge.getByRole('button', { name: 'Remove first.pdf', exact: true }).waitFor()
+
+    await page.getByRole('button', { name: 'Browse PDF tools' }).click()
+    await page.getByRole('button', { name: /Split PDF/ }).click()
+    await split.getByText('first.pdf', { exact: true }).waitFor()
+    await page.getByRole('button', { name: 'Remove first.pdf from session' }).click()
+    await split.getByText('first.pdf', { exact: true }).waitFor({ state: 'detached' })
+    const direct = await PDFDocument.create()
+    direct.addPage([280, 300])
+    await split.locator('input[type="file"]').setInputFiles({
+      name: 'from-tool.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await direct.save())
+    })
+    await page.getByLabel('Session PDF').locator('option', { hasText: 'from-tool.pdf' }).waitFor({ state: 'attached' })
+
+    const nav = page.getByRole('navigation', { name: 'Main navigation' })
+    await nav.getByRole('link', { name: 'Editor' }).click()
+    const preview = page.getByRole('region', { name: 'Document preview' })
+    await preview.locator('canvas[width="280"]').waitFor()
+    await page.getByRole('button', { name: 'Remove from-tool.pdf from session' }).click()
+    await preview.getByRole('heading', { name: 'Open a PDF to begin' }).waitFor()
+    console.log('PASS shared PDF UI - Preloaded Home uploads, switched source, reused a tool upload, and removed files in tools and Editor.')
+  } finally {
+    await page.close()
+  }
+}
+
+async function checkNotificationLayout(browser, port) {
+  const page = await browser.newPage({ viewport: { width: 320, height: 640 }, hasTouch: true, isMobile: true })
+  page.setDefaultTimeout(20_000)
+  try {
+    await page.goto(getBaseUrl(port), { waitUntil: 'domcontentloaded' })
+    const notice = page.getByRole('status').filter({ hasText: 'Offline mode ready' })
+    await notice.waitFor()
+    const dismiss = page.getByRole('button', { name: 'Dismiss notification' })
+    const card = await notice.locator('xpath=../..').boundingBox()
+    const target = await dismiss.boundingBox()
+    assert(card && card.x >= 12 && card.x + card.width <= 308 && card.height < 120)
+    assert(target && target.width >= 44 && target.height >= 44)
+    await dismiss.click()
+    await notice.waitFor({ state: 'detached' })
+    console.log('PASS notification UI - The offline notice fits a 320px screen and has a 44px dismiss target.')
+  } finally {
+    await page.close()
+  }
+}
+
+async function checkFilesPanel(browser, port) {
+  const page = await browser.newPage({ viewport: { width: 360, height: 800 }, hasTouch: true, isMobile: true })
+  page.setDefaultTimeout(20_000)
+  try {
+    await page.goto(getBaseUrl(port))
+    await page.getByRole('button', { name: 'Files (0)', exact: true }).click()
+    const panel = page.getByRole('dialog', { name: 'Session files' })
+    const pdf = await PDFDocument.create()
+    pdf.addPage()
+    const buffer = Buffer.from(await pdf.save())
+    await panel.getByLabel('Add PDFs to session').setInputFiles([
+      { name: 'panel-first.pdf', mimeType: 'application/pdf', buffer },
+      { name: 'panel-second.pdf', mimeType: 'application/pdf', buffer }
+    ])
+    const first = panel.getByRole('button', { name: 'Select panel-first.pdf', exact: true })
+    const second = panel.getByRole('button', { name: 'Select panel-second.pdf', exact: true })
+    await second.click()
+    assert.equal(await second.getAttribute('aria-pressed'), 'true')
+    await panel.getByRole('button', { name: 'Remove panel-second.pdf from session' }).click()
+    await second.waitFor({ state: 'detached' })
+    assert.equal(await first.getAttribute('aria-pressed'), 'true')
+    await panel.getByRole('button', { name: 'Undo', exact: true }).click()
+    await panel.getByRole('button', { name: 'Select panel-second.pdf', exact: true, pressed: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'hidden' })
+    const filesButton = page.getByRole('button', { name: 'Files (2)', exact: true })
+    assert(await filesButton.evaluate(button => button === document.activeElement))
+    await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Tools' }).click()
+    await page.getByRole('button', { name: /Split PDF/ }).click()
+    const workbench = page.locator('.tool-workbench')
+    await workbench.getByText('panel-second.pdf', { exact: true }).waitFor()
+    await filesButton.click()
+    await panel.getByRole('button', { name: 'Select panel-first.pdf', exact: true }).click()
+    await panel.getByRole('button', { name: 'Close files' }).click()
+    await workbench.getByText('panel-first.pdf', { exact: true }).waitFor()
+    await workbench.getByRole('radio', { name: /Custom Ranges/ }).check()
+    const range = workbench.getByRole('textbox', { name: 'Page range 1' })
+    await range.fill('1')
+    await filesButton.click()
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      panel.getByRole('button', { name: 'Download panel-second.pdf', exact: true }).click()
+    ])
+    assert.equal(download.suggestedFilename(), 'panel-second.pdf')
+    await panel.getByRole('button', { name: 'Remove panel-second.pdf from session' }).click()
+    await panel.getByRole('button', { name: 'Close files' }).click()
+    assert.equal(await range.inputValue(), '1')
+    console.log('PASS Files panel UI - Added, switched, removed and restored a PDF, and returned focus on close.')
   } finally {
     await page.close()
   }
@@ -249,14 +382,15 @@ async function checkGrayscaleRange(browser, port) {
     source.addPage().drawText('Converted page')
     source.addPage().drawText('Preserved page')
     await page.goto(`${getBaseUrl(port)}/tools?tool=grayscale`)
-    await page.locator('input[type="file"]').setInputFiles({
+    await page.locator('.tool-workbench input[type="file"]').setInputFiles({
       name: 'grayscale.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await source.save())
     })
     await page.getByRole('button', { name: 'Pages', exact: true }).click()
     await page.getByRole('radio', { name: 'Odd pages only' }).check()
     await page.getByRole('button', { name: 'Convert to Grayscale', exact: true }).click()
     const [download] = await Promise.all([
-      page.waitForEvent('download'), page.getByRole('button', { name: 'Download PDF' }).click()
+      page.waitForEvent('download'),
+      page.getByRole('region', { name: 'Results' }).getByRole('button', { name: 'Download', exact: true }).click()
     ])
     const pdf = await PDFDocument.load(readFileSync(await download.path()))
     const [converted, preserved] = pdf.getPages()
@@ -277,7 +411,7 @@ async function checkImageExportRange(browser, port) {
     source.addPage([200, 300]).drawText('One')
     source.addPage([200, 300]).drawText('Two')
     await page.goto(`${getBaseUrl(port)}/tools?tool=convert-from-pdf`, { waitUntil: 'domcontentloaded' })
-    await page.locator('input[type="file"]').setInputFiles({
+    await page.locator('.tool-workbench input[type="file"]').setInputFiles({
       name: 'images.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await source.save())
     })
     await page.getByRole('checkbox', { name: 'Convert specific page range' }).check()
@@ -312,7 +446,7 @@ async function checkHomeAndCatalog(browser, port) {
     await page.goto(getBaseUrl(port))
     await page.getByRole('button', { name: 'Choose PDFs' }).waitFor()
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'Home should fit the mobile viewport.')
-    const upload = page.locator('input[type="file"]')
+    const upload = page.getByLabel('PDF files', { exact: true })
     await upload.setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('text') })
     await page.getByRole('alert').filter({ hasText: 'notes.txt' }).waitFor()
     const source = await PDFDocument.create()
@@ -320,7 +454,7 @@ async function checkHomeAndCatalog(browser, port) {
     const bytes = Buffer.from(await source.save())
     await upload.setInputFiles({ name: 'sample.pdf', mimeType: 'application/pdf', buffer: bytes })
     await page.getByText('1 PDF added to your session.').waitFor()
-    await page.getByRole('button', { name: /sample\.pdf/ }).waitFor()
+    await page.getByRole('button', { name: /^sample\.pdf/ }).waitFor()
     await page.getByRole('button', { name: 'Browse PDF tools' }).click()
     await page.getByRole('button', { name: 'OCR', exact: true }).click()
     await page.getByRole('button', { name: 'OCR', exact: true, pressed: true }).waitFor()
@@ -381,7 +515,7 @@ async function checkBatchOperations(browser, port) {
     source.addPage([200, 300]).drawText('Batch test')
     const bytes = Buffer.from(await source.save())
     await page.goto(`${getBaseUrl(port)}/tools?tool=batch`, { waitUntil: 'domcontentloaded' })
-    await page.getByLabel('Add PDFs').setInputFiles([
+    await page.getByLabel('Add PDFs', { exact: true }).setInputFiles([
       { name: 'first.pdf', mimeType: 'application/pdf', buffer: bytes },
       { name: 'bad.pdf', mimeType: 'application/pdf', buffer: Buffer.from('bad pdf') },
       { name: 'second.pdf', mimeType: 'application/pdf', buffer: bytes }
@@ -393,7 +527,9 @@ async function checkBatchOperations(browser, port) {
     await page.getByText('2 of 3 files completed.', { exact: true }).waitFor()
     for (const name of ['first_batch.pdf', 'second_batch.pdf']) {
       const [download] = await Promise.all([
-        page.waitForEvent('download'), page.getByRole('button', { name: `Download ${name}` }).click()
+        page.waitForEvent('download'),
+        page.getByRole('region', { name: 'Results' }).getByRole('listitem').filter({ hasText: name })
+          .getByRole('button', { name: 'Download', exact: true }).click()
       ])
       const pdf = await PDFDocument.load(readFileSync(await download.path()))
       assert.equal(pdf.getPageCount(), 1)
@@ -418,9 +554,15 @@ async function checkSecurityDownloads(browser, port) {
     const submit = async name => page.getByRole('button', { name, exact: true }).click()
     const downloadPdf = async () => {
       const [download] = await Promise.all([
-        page.waitForEvent('download'), page.getByRole('button', { name: 'Download PDF', exact: true }).click()
+        page.waitForEvent('download'),
+        page.getByRole('region', { name: 'Results' }).getByRole('button', { name: 'Download', exact: true }).click()
       ])
       return readFileSync(await download.path())
+    }
+    const useResultIn = async tool => {
+      await page.getByRole('region', { name: 'Results' }).getByRole('link', { name: 'Use in another tool' }).click()
+      assert.equal(await page.getByRole('button', { name: /Compress PDF/ }).count(), 0, 'Protected output should only offer compatible tools.')
+      await page.getByRole('button', { name: tool }).click()
     }
     await openTool('encrypt', await pdf.save())
     await page.getByLabel('Open password', { exact: true }).fill('reader pass 1')
@@ -429,7 +571,7 @@ async function checkSecurityDownloads(browser, port) {
     const encrypted = await downloadPdf()
     assert.equal((await PDFDocument.load(encrypted, { ignoreEncryption: true })).isEncrypted, true)
 
-    await openTool('security', encrypted)
+    await useResultIn(/Security Permissions/)
     const current = page.getByLabel('Current owner password')
     await current.fill('reader pass 1')
     await page.getByLabel('New open password').fill('reader pass 2')
@@ -440,8 +582,9 @@ async function checkSecurityDownloads(browser, port) {
     await current.fill('owner pass 1')
     await submit('Update permissions')
     const updated = await downloadPdf()
+    assert.equal((await PDFDocument.load(updated, { ignoreEncryption: true })).isEncrypted, true)
 
-    await openTool('decrypt', updated)
+    await useResultIn(/Decrypt PDF/)
     await page.getByLabel('PDF password').fill('reader pass 1')
     await submit('Decrypt PDF')
     await page.getByRole('alert').filter({ hasText: /check the password/i }).waitFor()
@@ -500,7 +643,7 @@ async function checkResponsiveWorkspaces(browser, port) {
     await page.getByRole('status').filter({ hasText: 'Opened 1 PDF.' }).waitFor()
     const editorTabs = page.getByRole('group', { name: 'Editor view' })
     await editorTabs.getByRole('button', { name: 'Files' }).click()
-    await page.getByRole('button', { name: /mobile-editor\.pdf/ }).waitFor()
+    await page.getByRole('button', { name: /^mobile-editor\.pdf/ }).waitFor()
     await editorTabs.getByRole('button', { name: 'Pages' }).click()
     await page.getByRole('complementary', { name: 'Files and pages' }).waitFor()
     await editorTabs.getByRole('button', { name: 'Preview' }).click()
@@ -545,7 +688,38 @@ async function checkMobileBrowser(browser, port, device, label) {
     ])
     const result = await PDFDocument.load(readFileSync(await download.path()))
     assert.deepEqual(result.getPages().map(pdfPage => pdfPage.getWidth()), [240, 200])
-    console.log(`PASS ${label} - Opened, previewed, reordered, and downloaded a PDF.`)
+    const nav = page.getByRole('navigation', { name: 'Main navigation' })
+    await nav.getByRole('link', { name: 'Tools' }).click()
+    await page.getByRole('button', { name: /Split PDF/ }).click()
+    const splitTool = page.locator('.tool-workbench')
+    await splitTool.getByText('mobile.pdf', { exact: true }).waitFor()
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'The shared PDF controls should fit the phone viewport.')
+    await splitTool.getByRole('radio', { name: /Custom Ranges/ }).check()
+    await splitTool.getByRole('textbox', { name: 'Page range 1' }).fill('2')
+    await splitTool.getByRole('button', { name: 'Split PDF', exact: true }).click()
+    const results = page.getByRole('region', { name: 'Results' })
+    await results.getByText('mobile_part_1_2-2.pdf', { exact: true }).waitFor()
+    await results.getByRole('link', { name: 'Use in another tool' }).click()
+    await page.getByRole('button', { name: 'Files (2)', exact: true }).click()
+    const panel = page.getByRole('dialog', { name: 'Session files' })
+    await panel.getByRole('button', { name: 'Select mobile.pdf', exact: true }).click()
+    await panel.getByRole('button', { name: 'Close files' }).click()
+    await page.getByRole('button', { name: /Compress PDF/ }).click()
+    const compressTool = page.locator('.tool-workbench')
+    await compressTool.getByText('mobile_part_1_2-2.pdf', { exact: true }).waitFor()
+    assert.equal(await compressTool.getByText('mobile.pdf', { exact: true }).count(), 0)
+    await compressTool.getByRole('button', { name: 'Compress Files', exact: true }).click()
+    const [compressedDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      results.getByRole('button', { name: 'Download', exact: true }).click()
+    ])
+    const compressed = await PDFDocument.load(readFileSync(await compressedDownload.path()))
+    assert.deepEqual(compressed.getPages().map(pdfPage => pdfPage.getWidth()), [200])
+    await nav.getByRole('link', { name: 'Home' }).click()
+    const remove = page.getByRole('button', { name: 'Remove mobile.pdf from session' })
+    await remove.click()
+    await remove.waitFor({ state: 'detached' })
+    console.log(`PASS ${label} - Uploaded, reordered, split, handed off to compression, downloaded, and removed a PDF.`)
   } finally {
     await page.close()
   }
@@ -576,13 +750,14 @@ async function checkDocxConversion(browser, port) {
   page.setDefaultTimeout(20_000)
   try {
     await page.goto(`${getBaseUrl(port)}/tools?tool=convert-to-pdf`, { waitUntil: 'domcontentloaded' })
-    await page.locator('input[type="file"]').setInputFiles({
+    await page.locator('.tool-workbench input[type="file"]').setInputFiles({
       name: 'fixture.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       buffer: await Packer.toBuffer(input)
     })
     await page.getByRole('button', { name: 'Convert to PDF', exact: true }).click()
     const [download] = await Promise.all([
-      page.waitForEvent('download'), page.getByRole('button', { name: 'Download PDF', exact: true }).click()
+      page.waitForEvent('download'),
+      page.getByRole('region', { name: 'Results' }).getByRole('button', { name: 'Download', exact: true }).click()
     ])
     const bytes = readFileSync(await download.path())
     assert.equal((await PDFDocument.load(bytes)).getPageCount(), 1)
@@ -676,6 +851,9 @@ async function main() {
     await checkSecurityDownloads(browser, port)
     await checkResponsiveWorkspaces(browser, port)
     await checkDocxConversion(browser, port)
+    await checkSharedToolFiles(browser, port)
+    await checkNotificationLayout(browser, port)
+    await checkFilesPanel(browser, port)
   } finally {
     if (browser) {
       await browser.close()

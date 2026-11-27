@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef } from 'react'
 import { Upload, Scissors, RefreshCw, AlertCircle, Eye, Download, Settings, Bookmark, Hash, Target, Layers, Search, FileText, Trash2, Plus } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 
@@ -59,7 +60,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
   const [extractionResults, setExtractionResults] = useState<any[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [config, setConfig] = useState<ExtractionConfig>({
@@ -79,7 +80,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
     }
   })
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       alert('Please select a PDF file')
       return
@@ -94,6 +95,8 @@ const AdvancedPageExtractionTool: React.FC = () => {
     setExtractionResults([])
     await generatePreview(file)
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const generatePreview = async (file: File) => {
     try {
@@ -452,7 +455,7 @@ const AdvancedPageExtractionTool: React.FC = () => {
           data: extractedPDF
         } as any
         
-        addFile(pdfFile)
+        publishResult(pdfFile)
         results.push({
           section,
           fileName,

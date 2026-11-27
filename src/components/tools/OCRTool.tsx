@@ -1,8 +1,10 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useEffect } from 'react'
 import { Upload, Download, RefreshCw, Scan, Eye, EyeOff, Search, Copy, FileText, Settings, Layers, Zap, CheckCircle } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
+import { downloadTextFile } from '../../lib/fileUtils'
 
 interface OCROptions {
   language: string[]
@@ -42,6 +44,7 @@ const OCRTool: React.FC = () => {
   const [isDragOver, setIsDragOver] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
   const [ocrResults, setOcrResults] = useState<OCRResult[]>([])
+  const [textOutput, setTextOutput] = useState<{ name: string; text: string } | null>(null)
   const [selectedPage, setSelectedPage] = useState(1)
   const [activeTab, setActiveTab] = useState<'settings' | 'preview' | 'results' | 'text'>('settings')
   const [showOverlay, setShowOverlay] = useState(true)
@@ -50,7 +53,7 @@ const OCRTool: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<OCROptions>({
@@ -173,7 +176,7 @@ const OCRTool: React.FC = () => {
     ctx.restore()
   }
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       alert('Please select a PDF file.')
       return
@@ -200,12 +203,15 @@ const OCRTool: React.FC = () => {
       setSelectedFile(fileData)
       setSelectedPage(1)
       setOcrResults([])
+      setTextOutput(null)
       console.log('PDF loaded:', fileData.name, `${pageCount} pages`)
     } catch (error) {
       console.error('Error loading PDF:', error)
       alert('Error loading PDF file. Please try again.')
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault()
@@ -245,6 +251,7 @@ const OCRTool: React.FC = () => {
     if (!selectedFile) return
 
     setIsProcessing(true)
+    setTextOutput(null)
     const jobId = `ocr-${Date.now()}`
     
     try {
@@ -367,23 +374,14 @@ const OCRTool: React.FC = () => {
         const outputPageCount = await workerManager.getPageCount(searchablePdfData)
         
         const outputFileName = selectedFile.name.replace(/\.pdf$/i, '_searchable.pdf')
-        const searchablePdfBuffer = searchablePdfData.buffer.slice(
-          searchablePdfData.byteOffset,
-          searchablePdfData.byteOffset + searchablePdfData.byteLength
-        ) as ArrayBuffer
-        
-        const searchablePdf = {
+        publishResult({
           id: `ocr-searchable-${Date.now()}`,
           name: outputFileName,
           size: searchablePdfData.byteLength,
-          type: 'application/pdf',
           lastModified: Date.now(),
-          file: new File([searchablePdfBuffer], outputFileName, { type: 'application/pdf' }),
           pageCount: outputPageCount,
           data: searchablePdfData
-        } as any
-        
-        addFile(searchablePdf)
+        })
       }
 
       // Create text file if requested
@@ -392,26 +390,8 @@ const OCRTool: React.FC = () => {
           const text = options.preserveFormatting ? result.text : result.text.replace(/\s+/g, ' ').trim()
           return `Page ${result.pageNumber}:\n${text}\n\n`
         }).join('')
-        const textBlob = new Blob([allText], { type: 'text/plain' })
-        const textData = new Uint8Array(await textBlob.arrayBuffer())
-        
-        const textFileName = selectedFile.name.replace(/\.pdf$/i, '_ocr_text.txt')
-        const textBuffer = textData.buffer.slice(
-          textData.byteOffset,
-          textData.byteOffset + textData.byteLength
-        ) as ArrayBuffer
-        
-        const textFile = {
-          id: `ocr-text-${Date.now()}`,
-          name: textFileName,
-          size: textData.byteLength,
-          type: 'text/plain',
-          lastModified: Date.now(),
-          file: new File([textBuffer], textFileName, { type: 'text/plain' }),
-          data: textData
-        } as any
-        
-        addFile(textFile)
+        const name = selectedFile.name.replace(/\.pdf$/i, '_ocr_text.txt')
+        setTextOutput({ name, text: allText })
       }
 
       updateJob(jobId, {
@@ -1030,6 +1010,13 @@ const OCRTool: React.FC = () => {
         )}
       </div>
 
+      {textOutput && (
+        <div className="border-t border-[color:var(--line)] px-4 py-3">
+          <button type="button" className="btn btn-secondary" onClick={() => downloadTextFile(textOutput.text, textOutput.name)}>
+            Download extracted text
+          </button>
+        </div>
+      )}
       <canvas ref={canvasRef} className="hidden" />
     </div>
   )

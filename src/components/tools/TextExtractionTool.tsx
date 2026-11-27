@@ -1,6 +1,6 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useEffect } from 'react'
 import { Upload, Download, RefreshCw, FileText, Copy, Eye, Filter, Search, Hash, BarChart3, Type, Layers } from 'lucide-react'
-import { useAppStore } from '../../state/store'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { downloadFile, isValidPDFFile } from '../../lib/fileUtils'
@@ -49,7 +49,6 @@ const TextExtractionTool: React.FC = () => {
   const [filteredText, setFilteredText] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<ExtractionOptions>({
@@ -122,7 +121,7 @@ const TextExtractionTool: React.FC = () => {
     setFilteredText(allText)
   }
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     setError('')
     if (!isValidPDFFile(file)) {
       setError('Choose a PDF file.')
@@ -158,6 +157,8 @@ const TextExtractionTool: React.FC = () => {
       setError('Could not open this PDF. Choose a readable, unlocked PDF.')
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault()
@@ -281,7 +282,6 @@ const TextExtractionTool: React.FC = () => {
 
       const name = selectedFile.name.replace(/\.pdf$/i, '') + `_extracted.${extension}`
       const data = new TextEncoder().encode(content)
-      addFile({ id: `${jobId}-output`, name, size: data.byteLength, type: mimeType, lastModified: Date.now(), data } as any)
       setOutput({ name, data, mimeType })
       setExtractedText(result)
       setSelectedPage(pages[0])

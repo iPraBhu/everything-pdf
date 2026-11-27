@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useEffect } from 'react'
 import { Upload, Download, RefreshCw, FileText, Edit3, Check, X, Plus, Search, Save, Type } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import type { FillablePdfField } from '../../workers/pdfWorker'
@@ -44,7 +45,7 @@ const FillFormsTool: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
   const changedFields = formFields.filter(field => !field.readonly && field.value !== field.sourceValue)
 
@@ -73,7 +74,7 @@ const FillFormsTool: React.FC = () => {
     return () => { cancelled = true }
   }, [selectedFile])
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
       setError('Choose a PDF form.')
       return
@@ -105,6 +106,8 @@ const FillFormsTool: React.FC = () => {
       setError('Could not open the PDF. Choose a readable, unlocked PDF form.')
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault()
@@ -238,29 +241,14 @@ const FillFormsTool: React.FC = () => {
       updateJob(jobId, { progress: 80 })
       
       const outputFileName = selectedFile.name.replace(/\.pdf$/i, '_filled.pdf')
-      const filledBuffer = filledData.buffer.slice(
-        filledData.byteOffset,
-        filledData.byteOffset + filledData.byteLength
-      ) as ArrayBuffer
-      
-      const filledFile = {
+      publishResult({
         id: `filled-${Date.now()}`,
         name: outputFileName,
         size: filledData.byteLength,
-        type: 'application/pdf',
         lastModified: Date.now(),
-        file: new File([filledBuffer], outputFileName, { type: 'application/pdf' }),
         pageCount: selectedFile.pageCount,
         data: filledData
-      } as any
-      
-      addFile(filledFile)
-      const url = URL.createObjectURL(filledFile.file)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = outputFileName
-      link.click()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      })
 
       updateJob(jobId, {
         status: 'completed',
@@ -439,7 +427,7 @@ const FillFormsTool: React.FC = () => {
                 ) : (
                   <Download className="w-4 h-4 mr-2" />
                 )}
-                {isProcessing ? 'Filling...' : 'Fill & Download'}
+                {isProcessing ? 'Filling...' : 'Fill PDF'}
               </button>
             </div>
           )}

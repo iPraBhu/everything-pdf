@@ -7,6 +7,8 @@ import PageOrganizer from '../components/PageOrganizer'
 import { loadPDFDocument } from '../lib/pdf'
 import { workerManager } from '../lib/workerManager'
 import { formatFileSize } from '../lib/fileUtils'
+import { RemoveSessionFileButton } from '../components/RemoveSessionFileButton'
+import { Link } from 'react-router-dom'
 
 const Editor: React.FC = () => {
   const [showDetails, setShowDetails] = useState(false)
@@ -21,6 +23,7 @@ const Editor: React.FC = () => {
     files,
     activeFileId,
     addFile,
+    removeFile,
     updateFile,
     setActiveFile,
     setViewerPage,
@@ -50,14 +53,17 @@ const Editor: React.FC = () => {
             continue
           }
 
+          const id = crypto.randomUUID()
           addFile({
-            id: Math.random().toString(36).substring(2, 9),
+            id,
             name: file.name,
             size: file.size,
             pageCount,
             data,
-            lastModified: file.lastModified
+            lastModified: file.lastModified,
+            isUpload: true
           })
+          if (!loadedCount) setActiveFile(id)
           loadedCount++
         } catch (error) {
           const needsPassword = error instanceof Error && /password/i.test(error.message)
@@ -73,7 +79,7 @@ const Editor: React.FC = () => {
       setIsImporting(false)
       importInProgress.current = false
     }
-  }, [addFile])
+  }, [addFile, setActiveFile])
 
   const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
     onDrop,
@@ -98,7 +104,7 @@ const Editor: React.FC = () => {
   }, [selectedFile, setViewerPage, updateFile])
 
   const selectedFileAsFile = React.useMemo(() => {
-    if (!selectedFile) return undefined
+    if (!selectedFile || selectedFile.requiresPassword) return undefined
 
     return new File([new Uint8Array(selectedFile.data)], selectedFile.name, {
       type: 'application/pdf',
@@ -134,9 +140,9 @@ const Editor: React.FC = () => {
         </div>
       </header>
 
-      {importStatus && <p role="status" className="mb-3 text-sm text-[color:var(--ink-muted)]">{importStatus}</p>}
+      {importStatus && <p role="status" className="mb-2 text-sm text-[color:var(--ink-muted)] [overflow-wrap:anywhere]">{importStatus}</p>}
       {importErrors.length > 0 && (
-        <ul role="alert" className="mb-3 space-y-1 rounded-xl border border-red-300 px-4 py-3 text-sm text-red-800 dark:text-red-200">
+        <ul role="alert" className="mb-2 space-y-1 rounded-lg border border-red-300 px-3 py-2 text-sm text-red-800 [overflow-wrap:anywhere] dark:text-red-200">
           {importErrors.map((message, index) => <li key={index}>{message}</li>)}
         </ul>
       )}
@@ -196,27 +202,32 @@ const Editor: React.FC = () => {
                   <span className="sm:hidden">Use Add PDFs to open a document.</span>
                 </div>
                 {files.map((file: PDFFile) => (
-                  <button
-                    key={file.id}
-                    type="button"
-                    aria-pressed={activeFileId === file.id}
-                    onClick={() => {
-                      if (activeFileId !== file.id) {
-                        setViewerPage(1)
-                        setActiveFile(file.id)
-                      }
-                      if (window.innerWidth < 1024) setMobileSection('preview')
-                    }}
-                    className={`flex w-full min-w-0 items-center gap-3 rounded-xl border p-3 text-left ${activeFileId === file.id
-                      ? 'border-[color:var(--accent)] bg-[color:var(--surface-muted)]'
-                      : 'bg-[color:var(--bg-elevated)] hover:border-[color:var(--accent)]'}`}
-                  >
-                    <FileText className="h-4 w-4 shrink-0 text-[color:var(--accent)]" aria-hidden="true" />
-                    <span className="min-w-0">
-                      <span className="block truncate text-sm font-semibold text-[color:var(--ink)]">{file.name}</span>
-                      <span className="block text-xs text-[color:var(--ink-muted)]">{formatFileSize(file.size)}, {file.pageCount} pages</span>
-                    </span>
-                  </button>
+                  <div key={file.id} className={`flex min-w-0 items-center gap-1 rounded-xl border px-1 ${activeFileId === file.id
+                    ? 'border-[color:var(--accent)] bg-[color:var(--surface-muted)]'
+                    : 'bg-[color:var(--bg-elevated)] hover:border-[color:var(--accent)]'}`}>
+                    <button
+                      type="button"
+                      aria-pressed={activeFileId === file.id}
+                      onClick={() => {
+                        if (activeFileId !== file.id) {
+                          setViewerPage(1)
+                          setActiveFile(file.id)
+                        }
+                        if (window.innerWidth < 1024) setMobileSection('preview')
+                      }}
+                      className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg p-2 text-left"
+                    >
+                      <FileText className="h-4 w-4 shrink-0 text-[color:var(--accent)]" aria-hidden="true" />
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-semibold text-[color:var(--ink)]">{file.name}</span>
+                        <span className="block text-xs text-[color:var(--ink-muted)]">{formatFileSize(file.size)}, {file.pageCount} pages</span>
+                      </span>
+                    </button>
+                    <RemoveSessionFileButton name={file.name} onRemove={() => {
+                      removeFile(file.id)
+                      setImportStatus(`Removed ${file.name} from the session.`)
+                    }} />
+                  </div>
                 ))}
               </div>
             ) : (
@@ -240,8 +251,17 @@ const Editor: React.FC = () => {
                 <div className="mx-auto mb-5 grid size-14 place-items-center rounded-2xl border bg-[color:var(--bg-elevated)] text-[color:var(--accent)]">
                   <FileText className="size-7" aria-hidden="true" />
                 </div>
-                <h2 className="text-xl text-[color:var(--ink)]">Open a PDF to begin</h2>
-                <p className="mt-2 max-w-xs text-sm text-[color:var(--ink-muted)]">View pages, change their order, and download the updated document.</p>
+                {selectedFile?.requiresPassword ? (
+                  <>
+                    <h2 className="text-xl text-[color:var(--ink)]">This PDF requires a password</h2>
+                    <Link className="btn btn-primary mt-3" to={`/tools?tool=decrypt&source=${encodeURIComponent(selectedFile.id)}`}>Open Decrypt PDF</Link>
+                  </>
+                ) : (
+                  <>
+                    <h2 className="text-xl text-[color:var(--ink)]">Open a PDF to begin</h2>
+                    <p className="mt-2 max-w-xs text-sm text-[color:var(--ink-muted)]">View pages, change their order, and download the updated document.</p>
+                  </>
+                )}
               </div>
             </div>
           )}

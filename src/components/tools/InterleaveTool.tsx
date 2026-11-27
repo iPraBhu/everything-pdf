@@ -1,8 +1,9 @@
 import React, { useState, useRef } from 'react'
 import { Upload, Layers, Download, Settings, Eye, AlertCircle, RefreshCw, Plus, X, ArrowUp, ArrowDown } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
+import { useToolFiles } from '../ToolFilesContext'
 
 interface InterleaveModeType {
   id: string
@@ -59,10 +60,10 @@ const InterleaveTool: React.FC = () => {
   const [totalPages, setTotalPages] = useState<number[]>([])
   
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
-  const handleFileSelect = async (files: FileList) => {
+  const loadFiles = async (files: ArrayLike<File>) => {
     const pdfFiles = Array.from(files).filter(file => file.type === 'application/pdf')
     if (pdfFiles.length > 0) {
       setSelectedFiles(prev => [...prev, ...pdfFiles])
@@ -111,6 +112,8 @@ const InterleaveTool: React.FC = () => {
     
     setTotalPages(prev => [...prev, ...newPageCounts])
   }
+
+  const handleFileSelect = useToolFiles(loadFiles)
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
@@ -230,26 +233,17 @@ const InterleaveTool: React.FC = () => {
       const outputPageCount = await workerManager.getPageCount(result)
       
       // Create new file with interleaved content
-      const blob = new Blob([new Uint8Array(result)], { type: 'application/pdf' })
       const fileName = `interleaved_${options.mode}_${Date.now()}.pdf`
       
-      addFile({
+      publishResult({
         id: `interleave-${Date.now()}`,
         name: fileName,
-        size: blob.size,
+        size: result.byteLength,
         pageCount: outputPageCount,
-        data: new Uint8Array(await blob.arrayBuffer()),
+        data: result,
         lastModified: Date.now()
       })
-      
-      // Download the file
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = fileName
-      a.click()
-      URL.revokeObjectURL(url)
-      
+
       // Update job status
       updateJob(jobId, {
         status: 'completed',

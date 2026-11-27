@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, Type, Download, RefreshCw, AlignLeft, AlignCenter, AlignRight, Calendar, Hash, FileText, Eye, Layers } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { renderHeaderFooterText, type HeaderFooterMetadata } from '../../lib/headerFooterText'
@@ -51,7 +52,7 @@ const HeadersFootersTool: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'header' | 'footer' | 'styling' | 'variables'>('header')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<HeaderFooterOptions>({
@@ -111,7 +112,7 @@ const HeadersFootersTool: React.FC = () => {
     { key: '{creator}', label: 'Creator', description: 'Application that created the PDF' }
   ]
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       alert('Please select a PDF file')
       return
@@ -124,6 +125,8 @@ const HeadersFootersTool: React.FC = () => {
     setExportError('')
     await generatePreview(file, 1)
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const generatePreview = async (file: File, pageNumber: number) => {
     try {
@@ -309,7 +312,7 @@ const HeadersFootersTool: React.FC = () => {
         data: result
       } as any
       
-      addFile(pdfFile)
+      publishResult(pdfFile)
 
       updateJob(jobId, {
         status: 'completed',

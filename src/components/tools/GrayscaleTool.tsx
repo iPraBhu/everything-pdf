@@ -1,7 +1,9 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useEffect } from 'react'
 import { Upload, Download, RefreshCw, Eye, EyeOff, Palette, RotateCw, Grid3x3, Sliders, Settings } from 'lucide-react'
 import { PDFDocument } from 'pdf-lib'
-import { useAppStore, type PDFFile } from '../../state/store'
+import type { PDFFile } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 
@@ -25,7 +27,6 @@ interface PreviewData {
 
 const GrayscaleTool: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<PDFFile | null>(null)
-  const [result, setResult] = useState<PDFFile | null>(null)
   const [operationError, setOperationError] = useState('')
   const [isDragOver, setIsDragOver] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
@@ -36,7 +37,7 @@ const GrayscaleTool: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'method' | 'adjustment' | 'pages' | 'output'>('method')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
   const [options, setOptions] = useState<GrayscaleOptions>({
@@ -267,9 +268,8 @@ const GrayscaleTool: React.FC = () => {
     return outputPdf.save()
   }
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     setOperationError('')
-    setResult(null)
     if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
       setOperationError('Choose a PDF file to convert.')
       return
@@ -301,6 +301,8 @@ const GrayscaleTool: React.FC = () => {
       setOperationError('Could not open this PDF. Try a readable, unlocked file.')
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault()
@@ -334,7 +336,6 @@ const GrayscaleTool: React.FC = () => {
 
     setIsProcessing(true)
     setOperationError('')
-    setResult(null)
     const jobId = `grayscale-${Date.now()}`
     
     try {
@@ -365,8 +366,7 @@ const GrayscaleTool: React.FC = () => {
         data: grayscaleData
       }
 
-      addFile(grayscaleFile)
-      setResult(grayscaleFile)
+      publishResult(grayscaleFile)
 
       updateJob(jobId, {
         status: 'completed',
@@ -391,15 +391,6 @@ const GrayscaleTool: React.FC = () => {
     } finally {
       setIsProcessing(false)
     }
-  }
-
-  const downloadResult = (file: PDFFile) => {
-    const url = URL.createObjectURL(new Blob([new Uint8Array(file.data)], { type: 'application/pdf' }))
-    const link = document.createElement('a')
-    link.href = url
-    link.download = file.name
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const resetOptions = () => {
@@ -462,12 +453,6 @@ const GrayscaleTool: React.FC = () => {
       <div className="space-y-2 px-6 py-3 text-sm text-gray-700 dark:text-gray-300">
         <p>Selected pages become images. Their text, links, and form fields will no longer be interactive. Other pages retain their original content. Review forms and internal links in the new PDF.</p>
         {operationError && <p role="alert" className="text-red-700 dark:text-red-300">{operationError}</p>}
-        {result && (
-          <div className="flex flex-wrap items-center gap-3">
-            <p role="status">{result.name} is ready.</p>
-            <button type="button" className="btn btn-secondary" onClick={() => downloadResult(result)}>Download PDF</button>
-          </div>
-        )}
       </div>
 
       <div className="flex-1 flex overflow-hidden">

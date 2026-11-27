@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef } from 'react'
 import { Upload, Layers, Download, Settings, Eye, AlertCircle, RefreshCw } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { getPosterLayout } from '../../lib/posterLayout'
@@ -53,10 +54,10 @@ const PosterizeTool: React.FC = () => {
   const [error, setError] = useState('')
   
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
       setError('Choose a PDF file.')
       return
@@ -82,6 +83,8 @@ const PosterizeTool: React.FC = () => {
       setError('Could not open this PDF. Choose a readable, unlocked PDF.')
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
@@ -177,25 +180,16 @@ const PosterizeTool: React.FC = () => {
       const outputPageCount = await workerManager.getPageCount(result)
       
       // Create new file with posterized content
-      const blob = new Blob([new Uint8Array(result)], { type: 'application/pdf' })
       const fileName = selectedFile.name.replace(/\.pdf$/i, '_posterized.pdf')
       
-      addFile({
+      publishResult({
         id: `posterize-${Date.now()}`,
         name: fileName,
-        size: blob.size,
+        size: result.byteLength,
         pageCount: outputPageCount,
-        data: new Uint8Array(await blob.arrayBuffer()),
+        data: result,
         lastModified: Date.now()
       })
-      
-      // Download the file
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = fileName
-      a.click()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       
       // Update job status
       updateJob(jobId, {

@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef } from 'react'
 import { FileText, RefreshCw, AlertCircle, Info, Calendar, Tag, Save, Plus, Trash2, BookOpen } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { PDFDocument, PDFName, PDFString, PDFHexString } from 'pdf-lib'
@@ -93,10 +94,10 @@ const DocumentMetadataEditor: React.FC = () => {
   const uploadRequest = useRef(0)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
       setError('Choose a PDF file.')
       return
@@ -146,6 +147,8 @@ const DocumentMetadataEditor: React.FC = () => {
       if (request === uploadRequest.current) setIsAnalyzing(false)
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const applyTemplate = (templateId: string) => {
     const template = METADATA_TEMPLATES.find(t => t.name === templateId)
@@ -212,24 +215,14 @@ const DocumentMetadataEditor: React.FC = () => {
       const result = await workerManager.submitJob({ type: 'metadata', file: uint8Array, metadata: changes })
 
       const outputFileName = generateMetadataFileName()
-      const outputFile = new File([result], outputFileName, { type: 'application/pdf' })
-      const pdfFile = {
+      publishResult({
         id: Date.now().toString(),
-        name: outputFile.name,
-        size: outputFile.size,
-        type: outputFile.type,
-        lastModified: outputFile.lastModified,
-        file: outputFile,
+        name: outputFileName,
+        size: result.byteLength,
+        lastModified: Date.now(),
         pageCount: currentMetadata.pdfInfo.pageCount,
-        data: new Uint8Array(await outputFile.arrayBuffer())
-      } as any
-      addFile(pdfFile)
-      const url = URL.createObjectURL(outputFile)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = outputFileName
-      link.click()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+        data: new Uint8Array(result)
+      })
       setSavedFileName(outputFileName)
 
       updateJob(jobId, { status: 'completed', progress: 100, endTime: Date.now() })
@@ -608,7 +601,7 @@ const DocumentMetadataEditor: React.FC = () => {
             ) : (
               <Save className="w-5 h-5" />
             )}
-            {isProcessing ? 'Saving...' : hasChanges ? 'Save & Download PDF' : 'No Changes'}
+            {isProcessing ? 'Saving...' : hasChanges ? 'Save PDF' : 'No Changes'}
           </button>
           
 
@@ -622,7 +615,7 @@ const DocumentMetadataEditor: React.FC = () => {
             <AlertCircle className="w-5 h-5" />
             <span className="font-medium">Unsaved changes detected</span>
             <span className="text-sm">•</span>
-            <span className="text-sm">Save and download the PDF to apply changes</span>
+            <span className="text-sm">Save the PDF to apply changes</span>
           </div>
         </div>
       )}

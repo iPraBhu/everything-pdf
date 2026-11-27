@@ -1,6 +1,7 @@
+import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef } from 'react'
 import { Upload, Scissors, RefreshCw, AlertCircle, Eye, FileText, Zap, Brain, Search } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import { usePublishToolResult } from '../ToolResultsContext'
 import { useJobsStore } from '../../state/jobs'
 import { workerManager } from '../../lib/workerManager'
 import { globalBatchProcessor } from '../../lib/batchProcessor'
@@ -104,10 +105,10 @@ const SmartSplitterTool: React.FC = () => {
   const [sizeAnalysisError, setSizeAnalysisError] = useState('')
   
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { addFile } = useAppStore()
+  const publishResult = usePublishToolResult()
   const { addJob, updateJob } = useJobsStore()
 
-  const handleFileSelect = async (file: File) => {
+  const loadFile = async (file: File) => {
     if (file.type !== 'application/pdf') {
       alert('Please select a PDF file')
       return
@@ -207,6 +208,8 @@ const SmartSplitterTool: React.FC = () => {
       })
     }
   }
+
+  const handleFileSelect = useToolFile(loadFile)
 
   const generateSplitPredictions = (analysis: any, pageCount: number) => {
     const splits: Array<{ start: number; end: number; reason: string }> = []
@@ -363,7 +366,7 @@ const SmartSplitterTool: React.FC = () => {
         if (pageCount !== split.end - split.start + 1) {
           throw new Error(`Output ${index + 1} contains an unexpected number of pages.`)
         }
-        addFile({
+        publishResult({
           id: `smart-split-${jobId}-${index}`,
           name: fileName,
           size: fileData.byteLength,
@@ -417,7 +420,7 @@ const SmartSplitterTool: React.FC = () => {
           const split = predictedSplits[index]
           const fileName = generateFileName(selectedFile.name, index + 1, split)
           const pageCount = await workerManager.getPageCount(fileData)
-          addFile({
+          publishResult({
             id: `smart-batch-${Date.now()}-${index}`,
             name: fileName,
             size: fileData.byteLength,

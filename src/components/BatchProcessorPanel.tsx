@@ -69,7 +69,7 @@ export const BatchProcessorPanel: React.FC = () => {
   const hasOperations = operations.length > 0
 
   return (
-    <div className="fixed bottom-4 right-4 z-50">
+    <div className="batch-processor-panel fixed bottom-4 right-4 z-50">
       {/* Minimized View */}
       {!isOpen && (hasOperations || isProcessing) && (
         <div
