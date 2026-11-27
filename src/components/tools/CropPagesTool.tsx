@@ -106,7 +106,9 @@ const CropPagesTool: React.FC = () => {
     })
   }
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary || e.button !== 0) return
+    e.currentTarget.setPointerCapture(e.pointerId)
     const rect = e.currentTarget.getBoundingClientRect()
     const x = ((e.clientX - rect.left) / rect.width) * 100
     const y = ((e.clientY - rect.top) / rect.height) * 100
@@ -118,8 +120,8 @@ const CropPagesTool: React.FC = () => {
     setCropArea({ x, y, width: 0, height: 0 })
   }
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!isDragging) return
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging || !e.isPrimary) return
     
     const rect = e.currentTarget.getBoundingClientRect()
     const x = ((e.clientX - rect.left) / rect.width) * 100
@@ -133,7 +135,7 @@ const CropPagesTool: React.FC = () => {
     handleCropAreaChange({ x: startX, y: startY, width, height })
   }
 
-  const handleMouseUp = () => {
+  const endDrag = () => {
     setIsDragging(false)
   }
 
@@ -346,7 +348,7 @@ const CropPagesTool: React.FC = () => {
     <div className="h-full flex flex-col">
       {/* Header */}
       <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center space-x-3">
             <div className="w-10 h-10 bg-orange-100 dark:bg-orange-900 rounded-lg flex items-center justify-center">
               <Crop className="w-6 h-6 text-orange-600 dark:text-orange-400" />
@@ -485,7 +487,7 @@ const CropPagesTool: React.FC = () => {
                   <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
                     Crop Area (%)
                   </label>
-                  <div className="grid grid-cols-4 gap-4">
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                     <div>
                       <label className="block text-xs text-gray-500 mb-1">X</label>
                       <input
@@ -676,12 +678,13 @@ const CropPagesTool: React.FC = () => {
             {/* Preview Area */}
             <div className="overflow-auto">
             <div 
-              className="relative bg-white rounded-lg border border-gray-300 dark:border-gray-600 overflow-hidden cursor-crosshair"
+              className={`relative overflow-hidden rounded-lg border border-gray-300 bg-white dark:border-gray-600 ${!isPreset && !isAutomatic ? 'cursor-crosshair touch-none' : ''}`}
               style={{ width: `${zoom}%` }}
-              onMouseDown={!isPreset && !isAutomatic ? handleMouseDown : undefined}
-              onMouseMove={handleMouseMove}
-              onMouseUp={handleMouseUp}
-              onMouseLeave={handleMouseUp}
+              onPointerDown={!isPreset && !isAutomatic ? handlePointerDown : undefined}
+              onPointerMove={handlePointerMove}
+              onPointerUp={endDrag}
+              onPointerCancel={endDrag}
+              onLostPointerCapture={endDrag}
             >
               <img
                 src={preview}

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:net'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { chromium } from 'playwright-core'
+import { chromium, devices, webkit } from 'playwright-core'
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib'
 
 const host = '127.0.0.1'
@@ -456,6 +456,142 @@ async function checkSecurityDownloads(browser, port) {
   }
 }
 
+async function checkResponsiveWorkspaces(browser, port) {
+  const page = await browser.newPage({ viewport: { width: 360, height: 800 }, hasTouch: true, isMobile: true })
+  page.setDefaultTimeout(15_000)
+  const fitsViewport = async locator => {
+    const box = await locator.boundingBox()
+    assert(box && box.x >= -1 && box.x + box.width <= page.viewportSize().width + 1, 'Expected the controls to fit the viewport.')
+  }
+  try {
+    await page.goto(getBaseUrl(port), { waitUntil: 'domcontentloaded' })
+    const nav = page.getByRole('navigation', { name: 'Main navigation' })
+    await fitsViewport(nav)
+    for (const link of await nav.getByRole('link').all()) {
+      assert((await link.boundingBox()).height >= 44, 'Navigation targets must be at least 44 pixels tall.')
+    }
+    await fitsViewport(page.getByRole('button', { name: 'Choose PDFs' }))
+    await nav.getByRole('link', { name: 'Tools' }).click()
+    const search = page.getByRole('searchbox', { name: 'Search tools' })
+    await search.waitFor()
+    await fitsViewport(search)
+    const categories = page.getByRole('group', { name: 'Tool categories' })
+    assert(await categories.evaluate(node => node.scrollWidth > node.clientWidth), 'Mobile category overflow should stay inside the filter row.')
+    await search.fill('crop')
+    await page.getByRole('button', { name: /Crop Pages/ }).click()
+    const input = page.locator('.tool-workbench input[type="file"]')
+    const source = await PDFDocument.create()
+    source.addPage([240, 350]).drawText('Crop preview')
+    await input.setInputFiles({ name: 'mobile-crop.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await source.save()) })
+    const preview = page.getByAltText('PDF Preview')
+    await preview.waitFor()
+    await fitsViewport(preview)
+    await fitsViewport(page.getByRole('button', { name: 'Crop PDF' }))
+    await preview.scrollIntoViewIfNeeded()
+    const crop = await preview.boundingBox()
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: crop.x + 12, y: crop.y + 12 }] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: crop.x + 94, y: crop.y + 130 }] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await page.getByText(/^Size: (?!100\.0%|0\.0%)\d/).waitFor()
+
+    await nav.getByRole('link', { name: 'Editor' }).click()
+    await page.getByLabel('Upload PDF files').setInputFiles({ name: 'mobile-editor.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await source.save()) })
+    await page.getByRole('status').filter({ hasText: 'Opened 1 PDF.' }).waitFor()
+    const editorTabs = page.getByRole('group', { name: 'Editor view' })
+    await editorTabs.getByRole('button', { name: 'Files' }).click()
+    await page.getByRole('button', { name: /mobile-editor\.pdf/ }).waitFor()
+    await editorTabs.getByRole('button', { name: 'Pages' }).click()
+    await page.getByRole('complementary', { name: 'Files and pages' }).waitFor()
+    await editorTabs.getByRole('button', { name: 'Preview' }).click()
+    await fitsViewport(page.getByRole('region', { name: 'Document preview' }))
+
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`${getBaseUrl(port)}/tools`, { waitUntil: 'domcontentloaded' })
+    await search.waitFor()
+    await fitsViewport(search)
+    assert(await categories.evaluate(node => node.scrollWidth <= node.clientWidth), 'The desktop category column should fit without scrolling sideways.')
+    console.log('PASS responsive UI - Verified touch navigation, mobile filters, crop gesture, editor views, and desktop catalog.')
+  } finally {
+    await page.close()
+  }
+}
+
+async function checkMobileBrowser(browser, port, device, label) {
+  const page = await browser.newPage(device)
+  page.setDefaultTimeout(25_000)
+  try {
+    const pdf = await PDFDocument.create()
+    pdf.addPage([200, 300]).drawText('First page')
+    pdf.addPage([240, 300]).drawText('Second page')
+    await page.goto(getBaseUrl(port), { waitUntil: 'domcontentloaded' })
+    await page.getByLabel('PDF files').setInputFiles({
+      name: 'mobile.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await pdf.save())
+    })
+    await page.getByRole('status').filter({ hasText: '1 PDF added to your session.' }).waitFor()
+    await page.getByRole('button', { name: 'Open in editor' }).click()
+    const preview = page.getByRole('region', { name: 'Document preview' })
+    await preview.locator('canvas').waitFor()
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Editor content should fit the phone viewport.')
+    const views = page.getByRole('group', { name: 'Editor view' })
+    await views.getByRole('button', { name: 'Pages', exact: true }).click()
+    await page.getByRole('button', { name: 'Select page 2', exact: true }).click()
+    await page.getByRole('button', { name: 'Move up', exact: true }).click()
+    await page.getByRole('button', { name: 'Select page 2', exact: true, pressed: false }).waitFor()
+    await views.getByRole('button', { name: 'Preview', exact: true }).click()
+    await preview.locator('canvas[width="240"]').waitFor()
+    const [download] = await Promise.all([
+      page.waitForEvent('download'), preview.getByRole('button', { name: 'Download', exact: true }).click()
+    ])
+    const result = await PDFDocument.load(readFileSync(await download.path()))
+    assert.deepEqual(result.getPages().map(pdfPage => pdfPage.getWidth()), [240, 200])
+    console.log(`PASS ${label} - Opened, previewed, reordered, and downloaded a PDF.`)
+  } finally {
+    await page.close()
+  }
+}
+
+async function checkMobileBrowsers(port) {
+  for (const { launch, device, label } of [
+    { launch: () => chromium.launch({ channel: 'chrome' }), device: devices['Pixel 7'], label: 'Chrome with Pixel 7 emulation' },
+    { launch: () => webkit.launch(), device: devices['iPhone 13'], label: 'WebKit with iPhone 13 emulation' }
+  ]) {
+    let browser
+    try {
+      browser = await launch()
+      await checkMobileBrowser(browser, port, device, label)
+    } catch (error) {
+      console.error(`FAIL ${label} - ${error instanceof Error ? error.message : error}`)
+      process.exitCode = 1
+    } finally {
+      await browser?.close()
+    }
+  }
+}
+
+async function checkDocxConversion(browser, port) {
+  const { Document, Packer, Paragraph } = await import('docx')
+  const input = new Document({ sections: [{ children: [new Paragraph('DOCX conversion smoke test')] }] })
+  const page = await browser.newPage()
+  page.setDefaultTimeout(20_000)
+  try {
+    await page.goto(`${getBaseUrl(port)}/tools?tool=convert-to-pdf`, { waitUntil: 'domcontentloaded' })
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'fixture.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      buffer: await Packer.toBuffer(input)
+    })
+    await page.getByRole('button', { name: 'Convert to PDF', exact: true }).click()
+    const [download] = await Promise.all([
+      page.waitForEvent('download'), page.getByRole('button', { name: 'Download PDF', exact: true }).click()
+    ])
+    const bytes = readFileSync(await download.path())
+    assert.equal((await PDFDocument.load(bytes)).getPageCount(), 1)
+    console.log('PASS DOCX conversion UI - Converted a Word document and downloaded a valid one-page PDF.')
+  } finally {
+    await page.close()
+  }
+}
+
 async function main() {
   const port = await choosePort(preferredPort)
   const shellUrl = `${getBaseUrl(port)}/tool-test-shell.html`
@@ -483,6 +619,11 @@ async function main() {
 
   try {
     await waitForServer(shellUrl)
+
+    if (process.argv.includes('--mobile')) {
+      await checkMobileBrowsers(port)
+      return
+    }
 
     browser = await chromium.launch({
       executablePath: browserPath,
@@ -533,6 +674,8 @@ async function main() {
     await checkProjectSnapshots(browser, port)
     await checkBatchOperations(browser, port)
     await checkSecurityDownloads(browser, port)
+    await checkResponsiveWorkspaces(browser, port)
+    await checkDocxConversion(browser, port)
   } finally {
     if (browser) {
       await browser.close()

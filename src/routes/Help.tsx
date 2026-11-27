@@ -8,7 +8,7 @@ const playbook = [
   },
   {
     title: 'Choose a tool',
-    text: 'Browse the catalog by task. Planned entries describe features that are unavailable in this release.'
+    text: 'Browse by category or search for a tool by name.'
   },
   {
     title: 'Save the result',
@@ -58,7 +58,7 @@ const realities = [
 ]
 
 const environment = [
-  'A current desktop browser with JavaScript, WebAssembly, and Web Workers enabled',
+  'A current browser with JavaScript, WebAssembly, and Web Workers enabled',
   'More memory helps with large image-heavy PDFs and OCR passes',
   'Mobile works for review and lighter jobs; dense multi-file editing is still better on a larger screen'
 ]

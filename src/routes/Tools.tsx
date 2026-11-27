@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ComponentType } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import {
   ArrowLeft,
+  ArrowUpRight,
   Crop,
   Droplets,
   Edit,
@@ -31,7 +32,8 @@ import {
   Type,
   Unlock,
   Wrench,
-  Zap
+  Zap,
+  type LucideIcon
 } from 'lucide-react'
 import ViewPDFTool from '../components/tools/ViewPDFTool'
 import EnhancedMergeTool from '../components/tools/EnhancedMergeTool'
@@ -68,9 +70,9 @@ interface Tool {
   id: string
   name: string
   description: string
-  icon: any
+  icon: LucideIcon
   category: string
-  component?: any
+  component?: ComponentType
   comingSoon?: boolean
 }
 
@@ -109,16 +111,16 @@ const tools: Tool[] = [
 ]
 
 const categories = [
-  { id: 'all', name: 'All Tools', icon: Wrench, accent: 'Everything in one view', gradient: 'from-[#29323b] to-[#5b6978]' },
-  { id: 'viewer', name: 'Viewer & Organize', icon: Eye, accent: 'Inspect and reorder', gradient: 'from-[#b24b30] to-[#d98462]' },
-  { id: 'edit', name: 'Edit', icon: Edit, accent: 'Adjust page content', gradient: 'from-[#0d6662] to-[#43b8b2]' },
-  { id: 'layout', name: 'Layout', icon: Layout, accent: 'Print and arrangement', gradient: 'from-[#526274] to-[#8799ab]' },
-  { id: 'convert', name: 'Convert', icon: RefreshCw, accent: 'Move between formats', gradient: 'from-[#a9781b] to-[#d2aa59]' },
-  { id: 'forms', name: 'Forms', icon: FileText, accent: 'Structured document input', gradient: 'from-[#6a5565] to-[#9a7f95]' },
-  { id: 'security', name: 'Security', icon: Shield, accent: 'Metadata and safeguards', gradient: 'from-[#8e4b3a] to-[#c17e69]' },
-  { id: 'optimize', name: 'Optimize', icon: Zap, accent: 'Reduce and streamline', gradient: 'from-[#245f49] to-[#56a37f]' },
-  { id: 'ocr', name: 'OCR', icon: Scan, accent: 'Extract readable text', gradient: 'from-[#245c73] to-[#6aa8c0]' },
-  { id: 'advanced', name: 'Advanced', icon: Settings, accent: 'Cleanup and workflows', gradient: 'from-[#50545b] to-[#8a9198]' }
+  { id: 'all', name: 'All Tools', icon: Wrench },
+  { id: 'viewer', name: 'View & organize', icon: Eye },
+  { id: 'edit', name: 'Edit', icon: Edit },
+  { id: 'layout', name: 'Layout', icon: Layout },
+  { id: 'convert', name: 'Convert', icon: RefreshCw },
+  { id: 'forms', name: 'Forms', icon: FileText },
+  { id: 'security', name: 'Security', icon: Shield },
+  { id: 'optimize', name: 'Optimize', icon: Zap },
+  { id: 'ocr', name: 'OCR', icon: Scan },
+  { id: 'advanced', name: 'Advanced', icon: Settings }
 ]
 
 function WorkbenchStatus() {
@@ -158,10 +160,10 @@ export function Tools() {
 
   const filteredTools = useMemo(() => tools.filter((tool) => {
     const matchesCategory = selectedCategory === 'all' || tool.category === selectedCategory
-    const query = searchQuery.trim().toLowerCase()
-    const matchesSearch = query.length === 0
-      || tool.name.toLowerCase().includes(query)
-      || tool.description.toLowerCase().includes(query)
+    const terms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    const category = categories.find(entry => entry.id === tool.category)?.name
+    const searchable = [tool.name, tool.description, category].join(' ').toLowerCase()
+    const matchesSearch = terms.every(term => searchable.includes(term))
     return matchesCategory && matchesSearch
   }), [searchQuery, selectedCategory])
 
@@ -184,18 +186,16 @@ export function Tools() {
       const ToolComponent = tool.component
       return (
         <div className="page-shell">
-          <div className="card-strong overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[color:var(--line)] px-5 py-5 sm:px-7">
-              <div>
-                <p className="text-sm text-[color:var(--ink-muted)]">{tool.description}</p>
-              </div>
-              <button onClick={handleBackToTools} className="btn btn-secondary">
-                <ArrowLeft className="h-4 w-4" />
-                Browse PDF tools
-              </button>
-            </div>
+          <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-1">
+            <button type="button" onClick={handleBackToTools} className="btn btn-secondary">
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+              Browse PDF tools
+            </button>
+            <p className="min-w-0 flex-1 basis-48 text-sm text-[color:var(--ink-muted)]">{tool.description}</p>
+          </div>
+          <div className="min-w-0 rounded-2xl border border-[color:var(--line)] bg-[color:var(--bg-elevated)]">
             <WorkbenchStatus key={`${tool.id}-status`} />
-            <div className="max-h-[calc(100vh-12rem)] overflow-auto">
+            <div className="tool-workbench min-w-0 lg:max-h-[calc(100dvh-11rem)] lg:overflow-auto">
               <ToolComponent key={tool.id} />
             </div>
           </div>
@@ -218,101 +218,103 @@ export function Tools() {
 
   return (
     <div className="page-shell">
-      <section className="hero-panel mb-5 p-5 sm:p-7">
-        <div className="grid items-end gap-4 md:grid-cols-2">
-          <div>
-            <h1 className="text-4xl text-[color:var(--ink)]">PDF tools</h1>
-            <p className="mt-2 text-sm text-[color:var(--ink-muted)]">{implementedCount} available{plannedCount > 0 && ` / ${plannedCount} planned`}</p>
-          </div>
-          <label className="block text-sm font-semibold text-[color:var(--ink)]">
-            Search tools
+      <header className="grid gap-5 border-b border-[color:var(--line)] pb-5 sm:pb-7 md:grid-cols-[minmax(0,1fr)_minmax(18rem,25rem)] md:items-end">
+        <div>
+          <h1 className="text-4xl leading-none text-[color:var(--ink)] sm:text-5xl">PDF tools</h1>
+          <p className="mt-3 text-sm text-[color:var(--ink-muted)]">Find the right tool for your document.</p>
+        </div>
+        <div className="min-w-0">
+          <label htmlFor="catalog-search" className="block text-sm font-semibold text-[color:var(--ink)]">Search tools</label>
+          <div className="relative mt-2">
+            <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-[color:var(--accent)]" aria-hidden="true" />
             <input
+              id="catalog-search"
               type="search"
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="Try OCR, merge, or crop"
-              className="input mt-2"
+              placeholder="Try merge, compress, or OCR"
+              className="input min-h-11 pl-11"
             />
-          </label>
-        </div>
-      </section>
-
-      <section>
-        <div role="group" aria-label="Tool categories" className="mb-5 flex flex-wrap gap-2">
-          {categories.map(category => (
-            <button
-              key={category.id}
-              onClick={() => setSelectedCategory(category.id)}
-              aria-pressed={selectedCategory === category.id}
-              className={`btn ${selectedCategory === category.id ? 'btn-primary' : 'btn-secondary'}`}
-            >
-              {category.name}
-            </button>
-          ))}
-        </div>
-
-        <div className="space-y-4">
-          <div className="card-strong p-5">
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-3xl text-[color:var(--ink)]">{activeCategory.name}</h2>
-              </div>
-              <div role="status" className="pill">{filteredTools.filter((tool) => tool.component && !tool.comingSoon).length} ready now</div>
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-2 2xl:grid-cols-3">
-              {filteredTools.map((tool) => {
-                const Icon = tool.icon
-                const category = categories.find((entry) => entry.id === tool.category) || categories[0]
-                const isAvailable = !!tool.component && !tool.comingSoon
-
-                return (
-                  <button
-                    key={tool.id}
-                    onClick={() => handleToolClick(tool)}
-                    disabled={!isAvailable}
-                    className={`tool-tile ${!isAvailable ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'}`}
-                  >
-                    <div className="mb-5 flex items-start justify-between gap-3">
-                      <div className={`flex h-12 w-12 items-center justify-center rounded-[16px] bg-gradient-to-r ${category.gradient} text-white shadow-lg`}>
-                        <Icon className="h-5 w-5" />
-                      </div>
-                      <span className={`rounded-full px-3 py-1 text-[0.68rem] font-semibold uppercase tracking-[0.24em] ${
-                        isAvailable
-                          ? 'bg-[rgba(13,102,98,0.12)] text-[color:var(--accent-2)]'
-                          : 'bg-[color:var(--surface-muted)] text-[color:var(--ink-muted)]'
-                      }`}>
-                        {isAvailable ? 'Ready' : 'Planned'}
-                      </span>
-                    </div>
-
-                    <h3 className="mb-2 text-2xl text-[color:var(--ink)]">{tool.name}</h3>
-                    <p className="text-sm leading-6 text-[color:var(--ink-muted)]">{tool.description}</p>
-
-                    <div className="mt-5 flex items-center justify-between text-xs uppercase tracking-[0.22em] text-[color:var(--ink-muted)]">
-                      <span>{category.name}</span>
-                      <span>{isAvailable ? 'Open' : 'Roadmap'}</span>
-                    </div>
-                  </button>
-                )
-              })}
-            </div>
-
-            {filteredTools.length === 0 && (
-              <div className="rounded-[24px] border border-dashed border-[color:var(--line-strong)] p-10 text-center">
-                <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-[rgba(212,93,66,0.12)] text-[color:var(--accent)]">
-                  <Search className="h-6 w-6" />
-                </div>
-                <h3 className="text-2xl text-[color:var(--ink)]">No matching tools</h3>
-                <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-[color:var(--ink-muted)]">
-                  Try another category or a shorter search term.
-                </p>
-                <button className="btn btn-secondary mt-4" onClick={() => { setSearchQuery(''); setSelectedCategory('all') }}>Clear filters</button>
-              </div>
-            )}
           </div>
         </div>
-      </section>
+      </header>
+
+      <div className="grid min-w-0 gap-5 pt-4 lg:grid-cols-[13rem_minmax(0,1fr)] lg:gap-8 lg:pt-6">
+        <div className="min-w-0 lg:sticky lg:top-20 lg:self-start">
+          <p className="mb-3 hidden px-2 text-xs font-semibold uppercase tracking-[0.14em] text-[color:var(--ink-muted)] lg:block">
+            Categories
+          </p>
+          <div role="group" aria-label="Tool categories" className="flex gap-2 overflow-x-auto pb-2 lg:grid lg:gap-1 lg:overflow-visible lg:pb-0">
+            {categories.map(category => {
+              const Icon = category.icon
+              const isSelected = selectedCategory === category.id
+              return (
+                <button
+                  key={category.id}
+                  type="button"
+                  onClick={() => setSelectedCategory(category.id)}
+                  aria-pressed={isSelected}
+                  className={`flex min-h-11 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-3 text-left text-sm font-semibold transition-colors focus-visible:-outline-offset-2 lg:w-full ${isSelected
+                    ? 'border-[color:var(--accent)] bg-[color:var(--surface-muted)] text-[color:var(--ink)]'
+                    : 'border-[color:var(--line)] bg-[color:var(--bg-elevated)] text-[color:var(--ink-muted)] hover:bg-[color:var(--surface-muted)] lg:border-transparent lg:bg-transparent'}`}
+                >
+                  <Icon className={`h-4 w-4 shrink-0 ${isSelected ? 'text-[color:var(--accent)]' : ''}`} aria-hidden="true" />
+                  {category.name}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <section aria-labelledby="catalog-results" className="min-w-0">
+          <div className="mb-4 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+            <h2 id="catalog-results" className="text-2xl text-[color:var(--ink)]">{activeCategory.name}</h2>
+            <p role="status" className="text-sm font-medium tabular-nums text-[color:var(--ink-muted)]">
+              {selectedCategory === 'all' && !searchQuery.trim()
+                ? `${implementedCount} available${plannedCount > 0 ? ` / ${plannedCount} planned` : ''}`
+                : `${filteredTools.length} ${filteredTools.length === 1 ? 'tool' : 'tools'}`}
+            </p>
+          </div>
+
+          {filteredTools.length > 0 ? (
+            <ul className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+              {filteredTools.map(tool => {
+                const Icon = tool.icon
+                const isAvailable = !!tool.component && !tool.comingSoon
+                return (
+                  <li key={tool.id} className="min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => handleToolClick(tool)}
+                      disabled={!isAvailable}
+                      className="group grid h-full w-full grid-cols-[2.25rem_minmax(0,1fr)_1rem] items-start gap-3 rounded-xl border border-[color:var(--line)] bg-[color:var(--bg-elevated)] p-3.5 text-left transition-colors hover:border-[color:var(--accent)] hover:bg-[color:var(--bg-strong)] focus-visible:border-[color:var(--accent)] disabled:cursor-not-allowed disabled:opacity-70"
+                    >
+                      <span className="grid h-9 w-9 place-items-center rounded-lg bg-[color:var(--surface-muted)] text-[color:var(--accent)]">
+                        <Icon className="h-4 w-4" aria-hidden="true" />
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block text-[0.94rem] font-semibold leading-snug text-[color:var(--ink)]">{tool.name}</span>
+                        <span className="mt-1 block text-sm leading-snug text-[color:var(--ink-muted)]">{tool.description}</span>
+                        {!isAvailable && <span className="mt-2 block text-xs font-semibold text-[color:var(--ink-muted)]">Planned</span>}
+                      </span>
+                      {isAvailable && <ArrowUpRight className="mt-0.5 h-4 w-4 text-[color:var(--ink-muted)] group-hover:text-[color:var(--accent)]" aria-hidden="true" />}
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          ) : (
+            <div className="rounded-xl border border-dashed border-[color:var(--line-strong)] px-5 py-10 text-center">
+              <Search className="mx-auto mb-3 h-6 w-6 text-[color:var(--accent)]" aria-hidden="true" />
+              <h3 className="text-2xl text-[color:var(--ink)]">No matching tools</h3>
+              <p className="mx-auto mt-2 max-w-md text-sm text-[color:var(--ink-muted)]">Try a shorter search term or choose another category.</p>
+              <button className="btn btn-secondary mt-4" type="button" onClick={() => { setSearchQuery(''); setSelectedCategory('all') }}>
+                Clear filters
+              </button>
+            </div>
+          )}
+        </section>
+      </div>
     </div>
   )
 }

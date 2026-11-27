@@ -4,14 +4,13 @@ import { useNavigate } from 'react-router-dom'
 import {
   ArrowRight,
   CloudUpload,
-  Eye,
+  LockKeyhole,
   FileText,
   Layers,
   ScanLine,
   SplitSquareHorizontal
 } from 'lucide-react'
 import { useAppStore } from '../state/store'
-import { BrandMark } from '../components/BrandMark'
 import { fileToUint8Array, formatFileSize } from '../lib/fileUtils'
 import { loadPDFDocument, getPageThumbnail } from '../lib/pdf'
 import type { PDFFile } from '../state/store'
@@ -84,79 +83,69 @@ export function Home() {
   }, [files])
 
   return (
-    <div className="page-shell">
-      <section className="hero-panel mb-8 p-5 sm:p-8">
-        <div className="grid items-center gap-8 lg:grid-cols-2">
-          <div>
-            <BrandMark className="mb-4 h-12 w-12" />
-            <h1 className="text-balance text-4xl leading-none text-[color:var(--ink)] sm:text-6xl">
-              Your PDF workbench
-            </h1>
-            <p className="mt-4 max-w-lg text-base leading-7 text-[color:var(--ink-muted)]">
-              Organize, edit, and export PDFs in your browser. Your files stay on this device.
-            </p>
-            <button onClick={() => navigate('/tools')} className="btn btn-secondary mt-5">
-              Browse PDF tools <ArrowRight className="h-4 w-4" />
+    <div className="page-shell home-page">
+      <section className="home-hero" aria-labelledby="home-heading">
+        <div className="home-intro">
+          <h1 id="home-heading">Get your PDFs<br className="hidden sm:block" /> in order.</h1>
+          <p>Merge, split, edit, and convert PDFs in your browser.</p>
+          <button onClick={() => navigate('/tools')} className="btn home-browse">
+            Browse PDF tools <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+        <div className="home-upload-wrap">
+          <div {...getRootProps()} className={`home-upload ${isDragActive ? 'home-upload-active' : ''}`} aria-busy={isLoading}>
+            <input {...getInputProps({ 'aria-label': 'PDF files' })} />
+            <div className="upload-paper" aria-hidden="true"><CloudUpload className="h-8 w-8" /></div>
+            <h2>{isDragActive ? 'Drop PDFs here' : 'Open your PDFs'}</h2>
+            <p>Drop files here, or choose one or more PDFs.</p>
+            <button type="button" onClick={open} disabled={isLoading} className="btn btn-primary home-upload-button">
+              {isLoading ? 'Opening PDFs...' : 'Choose PDFs'}
             </button>
+            <div className="home-privacy"><LockKeyhole className="h-3.5 w-3.5" aria-hidden="true" /> Processed on this device</div>
           </div>
-          <div>
-            <div {...getRootProps()} className={`rounded-[26px] border-2 border-dashed p-6 text-center sm:p-8 ${isDragActive ? 'border-[color:var(--accent)] bg-[color:var(--surface-muted)]' : 'border-[color:var(--line-strong)] bg-[color:var(--bg-elevated)]'}`} aria-busy={isLoading}>
-              <input {...getInputProps({ 'aria-label': 'PDF files' })} />
-              <CloudUpload className="mx-auto mb-3 h-9 w-9 text-[color:var(--accent)]" aria-hidden="true" />
-              <h2 className="text-2xl text-[color:var(--ink)]">{isDragActive ? 'Drop PDFs to add them' : 'Add PDFs'}</h2>
-              <p className="mb-4 mt-2 text-sm text-[color:var(--ink-muted)]">Drag in one or more PDFs, or choose files.</p>
-              <button type="button" onClick={open} disabled={isLoading} className="btn btn-primary">
-                {isLoading ? 'Opening PDFs...' : 'Choose PDFs'}
-              </button>
-            </div>
-            <p role="status" className="mt-2 text-sm text-[color:var(--ink)]">{isLoading ? 'Opening PDFs...' : uploadStatus}</p>
-            {uploadErrors.length > 0 && (
-              <ul role="alert" className="mt-2 space-y-1 rounded-xl border border-red-300 p-3 text-sm text-red-800 dark:text-red-200">
-                {uploadErrors.map((message, index) => <li key={index}>{message}</li>)}
-              </ul>
-            )}
-          </div>
+          <p role="status" className="home-upload-status">{isLoading ? 'Opening PDFs...' : uploadStatus}</p>
+          {uploadErrors.length > 0 && (
+            <ul role="alert" className="mt-3 space-y-1 rounded-lg border border-red-300 bg-white p-3 text-sm text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200">
+              {uploadErrors.map((message, index) => <li key={index}>{message}</li>)}
+            </ul>
+          )}
+          {uploadStatus && (
+            <button onClick={() => navigate('/editor')} className="btn btn-secondary mt-3">
+              Open in editor <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
         </div>
       </section>
 
-      <section className="mb-6">
-          <div className="mb-4 flex items-center justify-between gap-4">
-            <div>
-              <h2 className="text-3xl text-[color:var(--ink)]">Open a common workflow</h2>
-            </div>
-          <button onClick={() => navigate('/tools')} className="btn btn-ghost hidden sm:inline-flex">
-            All tools
-            <ArrowRight className="h-4 w-4" />
+      <section className="home-actions" aria-labelledby="common-tools">
+        <div className="home-section-heading">
+          <h2 id="common-tools">Common tasks</h2>
+          <button onClick={() => navigate('/tools')} className="btn btn-ghost">
+            All tools <ArrowRight className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
-
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="home-task-grid">
           {[
-            { name: 'Open & Review', detail: 'View pages, zoom, and inspect file structure.', route: '/tools?tool=view', icon: Eye },
-            { name: 'Merge PDFs', detail: 'Assemble multiple PDFs into one delivery set.', route: '/tools?tool=merge', icon: Layers },
-            { name: 'Split by Sections', detail: 'Break documents into ranges or smart sections.', route: '/tools?tool=smart-split', icon: SplitSquareHorizontal },
-            { name: 'Recognize Text', detail: 'Extract text and make scans searchable.', route: '/tools?tool=ocr', icon: ScanLine }
-          ].map((item) => {
-            const Icon = item.icon
-            return (
-              <button key={item.name} onClick={() => navigate(item.route)} className="tool-tile">
-                <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-[16px] border border-[color:var(--line)] bg-white/65 dark:bg-white/5">
-                  <Icon className="h-5 w-5 text-[color:var(--accent)]" />
-                </div>
-                <h3 className="mb-2 text-xl text-[color:var(--ink)]">{item.name}</h3>
-                <p className="text-sm leading-6 text-[color:var(--ink-muted)]">{item.detail}</p>
-              </button>
-            )
-          })}
+            { name: 'Merge PDFs', detail: 'Combine files in the order you choose.', route: '/tools?tool=merge', icon: Layers, tone: '' },
+            { name: 'Split PDF', detail: 'Save ranges as separate files.', route: '/tools?tool=split', icon: SplitSquareHorizontal, tone: 'home-task-blue' },
+            { name: 'Make searchable', detail: 'Add searchable text to scans.', route: '/tools?tool=searchable-pdf', icon: ScanLine, tone: 'home-task-green' },
+            { name: 'Convert to PDF', detail: 'Turn images, text, and DOCX into PDFs.', route: '/tools?tool=convert-to-pdf', icon: FileText, tone: 'home-task-amber' }
+          ].map(({ icon: Icon, ...item }) => (
+            <button key={item.name} onClick={() => navigate(item.route)} className="home-task">
+              <span className={`home-task-icon ${item.tone}`}><Icon className="h-5 w-5" aria-hidden="true" /></span>
+              <ArrowRight className="home-task-arrow h-4 w-4" aria-hidden="true" />
+              <h3>{item.name}</h3>
+              <p>{item.detail}</p>
+            </button>
+          ))}
         </div>
       </section>
 
       {files.length > 0 && (
-        <section className="card-strong p-5 sm:p-6">
+        <section className="card mt-8 p-5 sm:p-6">
           <div className="mb-5 flex items-center justify-between gap-4">
             <div>
-              <div className="section-label mb-2">Current session</div>
-              <h2 className="text-3xl text-[color:var(--ink)]">Loaded documents</h2>
+              <h2 className="text-3xl text-[color:var(--ink)]">Session files</h2>
             </div>
             <button onClick={() => navigate('/editor')} className="btn btn-secondary">
               Open editor

@@ -19,8 +19,9 @@ function App() {
         <Router>
           <div className="app-shell">
             <SEO />
+            <a href="#main-content" className="skip-link">Skip to content</a>
             <Navigation />
-            <main className="relative z-10 pb-12">
+            <main id="main-content" tabIndex={-1} className="relative z-10">
               <Routes>
                 <Route path="/" element={<Home />} />
                 <Route path="/tools" element={<Tools />} />

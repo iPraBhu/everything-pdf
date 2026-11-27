@@ -195,6 +195,18 @@ npm test
 # 5. Submit a pull request
 ```
 
+### Browser verification
+
+Run the PDF and UI regression suite with `npm run test:tools -- --build`.
+For phone-sized checks across two engines, install Chrome and run
+`node node_modules/playwright-core/cli.js install webkit`, then
+`npm run test:tools -- --build --mobile`.
+
+The mobile suite opens a PDF, reorders its pages, and checks the downloaded
+file in Chrome with a Pixel 7 profile and WebKit with an iPhone 13 profile.
+For a physical-device check, repeat that flow in Android Chrome and iPhone
+Safari, then reopen the exported file from the phone's Downloads or Files app.
+
 ### 🎯 **Contribution Areas**
 - 🐛 Bug fixes and improvements
 - ✨ New PDF manipulation tools
