@@ -1,6 +1,4 @@
 User-agent: *
 Allow: /
-Disallow: /editor
 
-Host: free-everything-pdf.prabhu-tools.com
 Sitemap: https://free-everything-pdf.prabhu-tools.com/sitemap.xml

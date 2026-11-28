@@ -254,7 +254,7 @@ async function checkSharedToolFiles(browser, port) {
       { name: 'second.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await second.save()) }
     ])
     await page.getByRole('status').filter({ hasText: '2 PDF files added' }).waitFor()
-    await page.getByRole('button', { name: /Split PDF/ }).click()
+    await page.getByRole('link', { name: /Split PDF/ }).click()
     const split = page.locator('.tool-workbench')
     await split.getByText('first.pdf', { exact: true }).waitFor()
     await page.getByLabel('Session PDF').selectOption({ label: 'second.pdf' })
@@ -262,7 +262,7 @@ async function checkSharedToolFiles(browser, port) {
     await split.getByText(/2 pages/).first().waitFor()
 
     await page.getByRole('button', { name: 'Browse PDF tools' }).click()
-    await page.getByRole('button', { name: /Merge PDFs/ }).click()
+    await page.getByRole('link', { name: /Merge PDFs/ }).click()
     const merge = page.locator('.tool-workbench')
     await merge.getByRole('button', { name: 'Remove first.pdf', exact: true }).waitFor()
     await merge.getByRole('button', { name: 'Remove second.pdf', exact: true }).waitFor()
@@ -272,7 +272,7 @@ async function checkSharedToolFiles(browser, port) {
     await merge.getByRole('button', { name: 'Remove first.pdf', exact: true }).waitFor()
 
     await page.getByRole('button', { name: 'Browse PDF tools' }).click()
-    await page.getByRole('button', { name: /Split PDF/ }).click()
+    await page.getByRole('link', { name: /Split PDF/ }).click()
     await split.getByText('first.pdf', { exact: true }).waitFor()
     await page.getByRole('button', { name: 'Remove first.pdf from session' }).click()
     await split.getByText('first.pdf', { exact: true }).waitFor({ state: 'detached' })
@@ -285,7 +285,7 @@ async function checkSharedToolFiles(browser, port) {
 
     const nav = page.getByRole('navigation', { name: 'Main navigation' })
     await nav.getByRole('link', { name: 'Tools' }).click()
-    await page.getByRole('button', { name: /^Organize Pages/ }).click()
+    await page.getByRole('link', { name: /^Organize Pages/ }).click()
     const preview = page.getByRole('region', { name: 'Document preview' })
     await preview.locator('canvas[width="280"]').waitFor()
     await page.getByRole('button', { name: 'Remove from-tool.pdf from session' }).click()
@@ -344,7 +344,7 @@ async function checkFilesPanel(browser, port) {
     const filesButton = page.getByRole('button', { name: 'Files (2)', exact: true })
     assert(await filesButton.evaluate(button => button === document.activeElement))
     await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Tools' }).click()
-    await page.getByRole('button', { name: /Split PDF/ }).click()
+    await page.getByRole('link', { name: /Split PDF/ }).click()
     const workbench = page.locator('.tool-workbench')
     await workbench.getByText('panel-second.pdf', { exact: true }).waitFor()
     await filesButton.click()
@@ -540,7 +540,7 @@ async function checkHomeAndCatalog(browser, port) {
     await page.goto(getBaseUrl(port))
     await page.getByRole('button', { name: 'Choose PDFs' }).waitFor()
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'Home should fit the mobile viewport.')
-    await page.getByRole('button', { name: /^Compress PDF/ }).click()
+    await page.getByRole('link', { name: /^Compress PDF/ }).click()
     await page.waitForURL('**/tools?tool=compress')
     await page.goto(getBaseUrl(port))
     const upload = page.getByLabel('PDF files', { exact: true })
@@ -554,13 +554,13 @@ async function checkHomeAndCatalog(browser, port) {
     await page.getByRole('button', { name: /^sample\.pdf/ }).waitFor()
     assert.equal(await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Editor', exact: true }).count(), 0)
     await page.getByRole('button', { name: 'Choose a tool', exact: true }).click()
-    await page.getByRole('button', { name: /^Split PDF/ }).click()
+    await page.getByRole('link', { name: /^Split PDF/ }).click()
     await page.locator('.tool-workbench').getByText('sample.pdf', { exact: true }).waitFor()
     await page.getByRole('button', { name: 'Browse PDF tools' }).click()
     const search = page.getByRole('searchbox', { name: 'Search tools' })
     for (const [alias, tool] of [['shrink', /^Compress PDF/], ['join', /^Merge PDFs/], ['cut', /^Split PDF/], ['scanned', /^OCR Text Recognition/]]) {
       await search.fill(alias)
-      await page.getByRole('button', { name: tool }).waitFor()
+      await page.getByRole('link', { name: tool }).waitFor()
     }
     await page.getByRole('button', { name: 'OCR', exact: true }).click()
     await page.getByRole('button', { name: 'OCR', exact: true, pressed: true }).waitFor()
@@ -568,10 +568,87 @@ async function checkHomeAndCatalog(browser, port) {
     await page.getByRole('heading', { name: 'No matching tools' }).waitFor()
     await page.getByRole('button', { name: 'Clear filters' }).click()
     await page.getByRole('button', { name: 'All Tools', exact: true, pressed: true }).waitFor()
-    await page.getByRole('button', { name: /^Organize Pages/ }).waitFor()
+    await page.getByRole('link', { name: /^Organize Pages/ }).waitFor()
     await page.goto(`${getBaseUrl(port)}/tools?tool=unknown`)
     await page.getByRole('heading', { name: 'Tool not found' }).waitFor()
     console.log('PASS home and catalog UI - Verified mobile upload feedback, search, category state, and invalid links.')
+  } finally {
+    await page.close()
+  }
+}
+
+async function checkSeo(browser, port) {
+  const page = await browser.newPage()
+  page.setDefaultTimeout(15_000)
+  const baseUrl = getBaseUrl(port)
+  const siteUrl = 'https://free-everything-pdf.prabhu-tools.com'
+  const readMetadata = async path => {
+    const canonical = `${siteUrl}${path}`
+    await page.waitForFunction(url => document.querySelector('link[rel="canonical"]')?.href === url, canonical)
+    assert.equal(await page.locator('link[rel="canonical"]').count(), 1)
+    assert.equal(await page.locator('script[type="application/ld+json"]').count(), 1)
+    assert.equal(await page.locator('meta[property="og:url"]').getAttribute('content'), canonical)
+    assert.equal(await page.locator('meta[name="twitter:url"]').getAttribute('content'), canonical)
+    assert.doesNotMatch(await page.locator('meta[name="robots"]').getAttribute('content') ?? '', /\bnoindex\b/i)
+    return {
+      title: await page.title(),
+      description: await page.locator('meta[name="description"]').getAttribute('content')
+    }
+  }
+
+  try {
+    await page.goto(`${baseUrl}/tools`)
+    const mergeLink = page.getByRole('link', { name: /^Merge PDFs/ })
+    await mergeLink.waitFor()
+    const catalog = await readMetadata('/tools')
+    const toolUrls = await page.locator('a[href^="/tools?tool="]').evaluateAll((links, origin) => (
+      links.map(link => new URL(link.getAttribute('href'), origin).href)
+    ), siteUrl)
+
+    await mergeLink.click()
+    const merge = await readMetadata('/tools?tool=merge')
+    assert.match(merge.title, /merge pdf/i)
+
+    await page.goto(`${baseUrl}/tools?source=local-file&tool=merge&category=viewer&utm_source=test`)
+    assert.deepEqual(await readMetadata('/tools?tool=merge'), merge)
+
+    await page.goto(`${baseUrl}/tools?tool=split`)
+    const split = await readMetadata('/tools?tool=split')
+    assert.match(split.title, /split pdf/i)
+
+    await page.goto(`${baseUrl}/help/`)
+    const help = await readMetadata('/help')
+
+    await page.goto(`${baseUrl}/`)
+    const home = await readMetadata('/')
+
+    const pages = [home, catalog, help, merge, split]
+    for (const key of ['title', 'description']) {
+      assert(pages.every(entry => entry[key]?.trim()), `Each page should have a ${key}.`)
+      assert.equal(new Set(pages.map(entry => entry[key])).size, pages.length, `Each page should have a distinct ${key}.`)
+    }
+
+    for (const path of ['/tools?tool=unknown', '/missing-page']) {
+      await page.goto(`${baseUrl}${path}`)
+      await page.waitForFunction(() => /\bnoindex\b/i.test(document.querySelector('meta[name="robots"]')?.content ?? ''))
+    }
+
+    const [robots, sitemap, toolShell, testShell] = await Promise.all([
+      page.request.get(`${baseUrl}/robots.txt`), page.request.get(`${baseUrl}/sitemap.xml`),
+      page.request.get(`${baseUrl}/tools?tool=merge`), page.request.get(`${baseUrl}/tool-test-shell.html`)
+    ])
+    assert(robots.ok() && sitemap.ok(), 'Both robots.txt and sitemap.xml should be published.')
+    assert((await robots.text()).split(/\r?\n/).includes(`Sitemap: ${siteUrl}/sitemap.xml`))
+    assert.match(sitemap.headers()['content-type'] ?? '', /xml/i)
+    assert.doesNotMatch(await toolShell.text(), /<link\b[^>]*\brel=["']canonical["']/i, 'The shared app shell should leave canonical URLs to the route.')
+    assert.match(await testShell.text(), /<meta\s+name="robots"\s+content="noindex"/i)
+    const urls = await page.evaluate(xml => {
+      const document = new DOMParser().parseFromString(xml, 'application/xml')
+      return [...document.getElementsByTagNameNS('http://www.sitemaps.org/schemas/sitemap/0.9', 'loc')]
+        .map(entry => entry.textContent.trim())
+    }, await sitemap.text())
+    assert.deepEqual(urls.sort(), [`${siteUrl}/`, `${siteUrl}/tools`, `${siteUrl}/help`, ...toolUrls].sort())
+    console.log('PASS SEO - Verified crawlable tool links, unique metadata, canonical URLs, noindex, and sitemap discovery.')
   } finally {
     await page.close()
   }
@@ -667,8 +744,8 @@ async function checkSecurityDownloads(browser, port) {
     }
     const useResultIn = async tool => {
       await page.getByRole('region', { name: 'Results' }).getByRole('link', { name: 'Use in another tool' }).click()
-      assert.equal(await page.getByRole('button', { name: /Compress PDF/ }).count(), 0, 'Protected output should only offer compatible tools.')
-      await page.getByRole('button', { name: tool }).click()
+      assert.equal(await page.getByRole('link', { name: /Compress PDF/ }).count(), 0, 'Protected output should only offer compatible tools.')
+      await page.getByRole('link', { name: tool }).click()
     }
     await openTool('encrypt', await pdf.save())
     await page.getByLabel('Open password', { exact: true }).fill('reader pass 1')
@@ -727,7 +804,7 @@ async function checkResponsiveWorkspaces(browser, port) {
     const categories = page.getByRole('group', { name: 'Tool categories' })
     assert(await categories.evaluate(node => node.scrollWidth > node.clientWidth), 'Mobile category overflow should stay inside the filter row.')
     await search.fill('crop')
-    await page.getByRole('button', { name: /Crop Pages/ }).click()
+    await page.getByRole('link', { name: /Crop Pages/ }).click()
     const input = page.locator('.tool-workbench input[type="file"]')
     const source = await PDFDocument.create()
     source.addPage([240, 350]).drawText('Crop preview')
@@ -746,7 +823,7 @@ async function checkResponsiveWorkspaces(browser, port) {
 
     await nav.getByRole('link', { name: 'Tools' }).click()
     await search.fill('organize')
-    await page.getByRole('button', { name: /^Organize Pages/ }).click()
+    await page.getByRole('link', { name: /^Organize Pages/ }).click()
     await page.getByLabel('Upload PDF files').setInputFiles({ name: 'mobile-editor.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await source.save()) })
     await page.getByRole('status').filter({ hasText: 'Opened 1 PDF.' }).waitFor()
     const organizerTabs = page.getByRole('group', { name: 'Organizer view' })
@@ -781,7 +858,7 @@ async function checkMobileBrowser(browser, port, device, label) {
     })
     await page.getByRole('status').filter({ hasText: '1 PDF added to your session.' }).waitFor()
     await page.getByRole('button', { name: 'Choose a tool', exact: true }).click()
-    await page.getByRole('button', { name: /^Organize Pages/ }).click()
+    await page.getByRole('link', { name: /^Organize Pages/ }).click()
     const preview = page.getByRole('region', { name: 'Document preview' })
     await preview.locator('canvas').waitFor()
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Organizer content should fit the phone viewport.')
@@ -799,7 +876,7 @@ async function checkMobileBrowser(browser, port, device, label) {
     assert.deepEqual(result.getPages().map(pdfPage => pdfPage.getWidth()), [240, 200])
     const nav = page.getByRole('navigation', { name: 'Main navigation' })
     await nav.getByRole('link', { name: 'Tools' }).click()
-    await page.getByRole('button', { name: /Split PDF/ }).click()
+    await page.getByRole('link', { name: /Split PDF/ }).click()
     const splitTool = page.locator('.tool-workbench')
     await splitTool.getByText('mobile.pdf', { exact: true }).waitFor()
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'The shared PDF controls should fit the phone viewport.')
@@ -813,7 +890,7 @@ async function checkMobileBrowser(browser, port, device, label) {
     const panel = page.getByRole('dialog', { name: 'Session files' })
     await panel.getByRole('button', { name: 'Select mobile.pdf', exact: true }).click()
     await panel.getByRole('button', { name: 'Close files' }).click()
-    await page.getByRole('button', { name: /Compress PDF/ }).click()
+    await page.getByRole('link', { name: /Compress PDF/ }).click()
     const compressTool = page.locator('.tool-workbench')
     await compressTool.getByText('mobile_part_1_2-2.pdf', { exact: true }).waitFor()
     assert.equal(await compressTool.getByText('mobile.pdf', { exact: true }).count(), 0)
@@ -954,6 +1031,7 @@ async function main() {
     await checkOrganizerUploadAndPageEdits(browser, port)
     await checkViewerPreview(browser, port)
     await checkHomeAndCatalog(browser, port)
+    await checkSeo(browser, port)
     await checkGrayscaleRange(browser, port)
     await checkImageExportRange(browser, port)
     await checkProjectSnapshots(browser, port)

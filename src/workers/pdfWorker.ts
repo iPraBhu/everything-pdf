@@ -1,10 +1,13 @@
 import { expose } from 'comlink'
 import {
   PDFDocument, PDFCheckBox, PDFDict, PDFDropdown, PDFName, PDFOptionList, PDFRadioGroup, PDFTextField,
-  rgb, degrees, StandardFonts, pushGraphicsState, popGraphicsState, rectangle, clip, endPath
+  rgb, degrees, StandardFonts, pushGraphicsState, popGraphicsState, rectangle, clip, endPath,
+  PDFStream, PDFRawStream, PDFRef
 } from 'pdf-lib'
 import * as pdfjsLib from 'pdfjs-dist'
 import pdfjsWorkerSrc from 'pdfjs-dist/build/pdf.worker.mjs?url'
+import createQpdf from '@soulehshaikh99/qpdf-wasm'
+import wasmUrl from '@soulehshaikh99/qpdf-wasm/dist/qpdf.wasm?url'
 import { getPosterLayout } from '../lib/posterLayout'
 import { getNUpCell } from '../lib/nUpLayout'
 import { renderHeaderFooterText } from '../lib/headerFooterText'
@@ -77,6 +80,8 @@ export interface PDFWorkerAPI {
 }
 
 class PDFWorker implements PDFWorkerAPI {
+  private qpdfInstancePromise: Promise<any> | undefined
+
   private createOffscreenCanvasFactory() {
     return {
       create: (width: number, height: number) => {
@@ -1086,14 +1091,239 @@ class PDFWorker implements PDFWorkerAPI {
     return await outputPdf.save()
   }
 
-  async compressPDF(pdfData: Uint8Array, _options: any = {}): Promise<Uint8Array> {
-    const pdfDoc = await PDFDocument.load(pdfData)
+  private async optimizeWithQpdf(bytes: Uint8Array): Promise<Uint8Array> {
+    try {
+      if (!this.qpdfInstancePromise) {
+        this.qpdfInstancePromise = (async () => {
+          const { log, error } = console
+          console.log = () => undefined
+          console.error = () => undefined
+          try {
+            const locateFile = () => {
+              if (typeof self !== 'undefined' && self.location) {
+                return new URL(wasmUrl, self.location.href).href
+              }
+              return wasmUrl
+            }
+            return await createQpdf({ locateFile })
+          } finally {
+            console.log = log
+            console.error = error
+          }
+        })().catch((err) => {
+          this.qpdfInstancePromise = undefined
+          throw err
+        })
+      }
+      const qpdf = await this.qpdfInstancePromise
+      const randId = Math.random().toString(36).slice(2, 7)
+      const inPath = `/in_${randId}.pdf`
+      const outPath = `/out_${randId}.pdf`
 
-    // Basic compression by re-saving with optimization
-    return await pdfDoc.save({
-      useObjectStreams: true,
-      addDefaultPage: false
-    })
+      qpdf.FS.writeFile(inPath, bytes)
+      const args = [
+        '--recompress-flate',
+        '--compression-level=9',
+        '--object-streams=generate',
+        inPath,
+        outPath
+      ]
+      const exitCode = qpdf.callMain(args)
+      if (exitCode === 0) {
+        const qpdfBytes = new Uint8Array(qpdf.FS.readFile(outPath))
+        try { qpdf.FS.unlink(outPath) } catch {}
+        try { qpdf.FS.unlink(inPath) } catch {}
+        if (qpdfBytes.length > 0 && qpdfBytes.length < bytes.length) {
+          return qpdfBytes
+        }
+      } else {
+        try { qpdf.FS.unlink(inPath) } catch {}
+        try { qpdf.FS.unlink(outPath) } catch {}
+      }
+    } catch (err) {
+      console.warn('QPDF structural optimization skipped:', err)
+    }
+    return bytes
+  }
+
+  private async downsamplePdfImages(
+    pdfDoc: PDFDocument,
+    maxDpi: number,
+    jpegQuality: number,
+    grayscale: boolean
+  ): Promise<number> {
+    let imagesReplaced = 0
+    const maxDim = Math.round(11 * Math.max(72, maxDpi))
+    const processedImages = new Map<string, PDFRef>()
+    const pages = pdfDoc.getPages()
+
+    for (const page of pages) {
+      const resources = page.node.Resources()
+      if (!resources) continue
+      const xObject = resources.lookup(PDFName.of('XObject'))
+      if (!(xObject instanceof PDFDict)) continue
+
+      for (const key of xObject.keys()) {
+        const refOrObj = xObject.get(key)
+        const obj = pdfDoc.context.lookup(refOrObj)
+        if (!(obj instanceof PDFStream) && !(obj instanceof PDFRawStream)) continue
+        const dict = obj.dict
+        if (!dict) continue
+        const subtype = dict.lookup(PDFName.of('Subtype'))
+        if (subtype?.toString() !== '/Image') continue
+
+        const refStr = refOrObj.toString()
+        if (processedImages.has(refStr)) {
+          xObject.set(key, processedImages.get(refStr)!)
+          continue
+        }
+
+        try {
+          const contents = typeof (obj as any).getContents === 'function' ? (obj as any).getContents() : (obj as any).contents
+          if (!contents || contents.length < 500) continue
+
+          const isJpeg = contents[0] === 0xff && contents[1] === 0xd8
+          const filter = dict.lookup(PDFName.of('Filter'))?.toString()
+          const isDct = filter === '/DCTDecode'
+
+          let blob = new Blob([contents], { type: isJpeg || isDct ? 'image/jpeg' : 'image/png' })
+          let imgBitmap: ImageBitmap | null = null
+          try {
+            imgBitmap = await createImageBitmap(blob)
+          } catch {
+            try {
+              blob = new Blob([contents], { type: isJpeg ? 'image/png' : 'image/jpeg' })
+              imgBitmap = await createImageBitmap(blob)
+            } catch {
+              imgBitmap = null
+            }
+          }
+
+          if (!imgBitmap) continue
+
+          const bWidth = imgBitmap.width
+          const bHeight = imgBitmap.height
+          if (!bWidth || !bHeight) {
+            imgBitmap.close()
+            continue
+          }
+
+          const scale = Math.min(1, maxDim / Math.max(bWidth, bHeight))
+          const targetW = Math.max(1, Math.round(bWidth * scale))
+          const targetH = Math.max(1, Math.round(bHeight * scale))
+
+          if (scale >= 0.99 && isJpeg && contents.length < 35000 && !grayscale) {
+            imgBitmap.close()
+            continue
+          }
+
+          const offscreen = new OffscreenCanvas(targetW, targetH)
+          const ctx = offscreen.getContext('2d')
+          if (!ctx) {
+            imgBitmap.close()
+            continue
+          }
+
+          if (grayscale) {
+            ctx.filter = 'grayscale(100%)'
+          }
+          ctx.drawImage(imgBitmap, 0, 0, targetW, targetH)
+          imgBitmap.close()
+
+          const compressedBlob = await offscreen.convertToBlob({
+            type: 'image/jpeg',
+            quality: jpegQuality
+          })
+          const compressedBytes = new Uint8Array(await compressedBlob.arrayBuffer())
+
+          if (compressedBytes.length < contents.length * 0.95) {
+            const newImg = await pdfDoc.embedJpg(compressedBytes)
+            xObject.set(key, newImg.ref)
+            if (refOrObj instanceof PDFRef) {
+              pdfDoc.context.delete(refOrObj)
+            }
+            processedImages.set(refStr, newImg.ref)
+            imagesReplaced++
+          }
+        } catch (imgErr) {
+          console.warn('Skipping image XObject compression:', imgErr)
+        }
+      }
+    }
+
+    return imagesReplaced
+  }
+
+  async compressPDF(pdfData: Uint8Array, options: any = {}): Promise<Uint8Array> {
+    const configOpt = options.config || options
+    const preset = configOpt.preset || 'web'
+    const isArchive = preset === 'archive'
+    const isPrint = preset === 'print'
+    const isMaximum = preset === 'maximum'
+
+    const maxDpi = typeof configOpt.imageProcessing?.maxImageDPI === 'number'
+      ? configOpt.imageProcessing.maxImageDPI
+      : (isMaximum ? 100 : isPrint ? 300 : isArchive ? 600 : 150)
+
+    const rawQuality = configOpt.imageProcessing?.jpegQuality
+      ?? (typeof configOpt.quality?.images === 'number' ? configOpt.quality.images * 100 : undefined)
+    const jpegQuality = Math.min(0.95, Math.max(0.1, (rawQuality ? rawQuality / 100 : (isMaximum ? 0.6 : isPrint ? 0.88 : 0.75))))
+
+    const downsampleImages = configOpt.imageProcessing?.downsampleImages !== undefined
+      ? Boolean(configOpt.imageProcessing.downsampleImages)
+      : !isArchive
+
+    const removeMetadata = Boolean(configOpt.optimization?.removeMetadata ?? isMaximum)
+    const removeThumbnails = Boolean(configOpt.optimization?.removeThumbnails ?? true)
+    const removeAnnotations = Boolean(configOpt.optimization?.removeAnnotations ?? false)
+    const grayscale = Boolean(configOpt.imageProcessing?.grayscaleCompression ?? false)
+
+    let intermediate = pdfData
+
+    try {
+      const pdfDoc = await PDFDocument.load(pdfData, { ignoreEncryption: true })
+
+      if (removeMetadata) {
+        try {
+          pdfDoc.catalog.delete(PDFName.of('PieceInfo'))
+          pdfDoc.catalog.delete(PDFName.of('Metadata'))
+        } catch {}
+      }
+
+      if (removeThumbnails) {
+        try {
+          pdfDoc.getPages().forEach(page => {
+            page.node.delete(PDFName.of('Thumb'))
+          })
+        } catch {}
+      }
+
+      if (removeAnnotations) {
+        try {
+          pdfDoc.getPages().forEach(page => {
+            page.node.delete(PDFName.of('Annots'))
+          })
+        } catch {}
+      }
+
+      if (downsampleImages) {
+        await this.downsamplePdfImages(pdfDoc, maxDpi, jpegQuality, grayscale)
+      }
+
+      intermediate = await pdfDoc.save({
+        useObjectStreams: true,
+        addDefaultPage: false
+      })
+    } catch (docErr) {
+      console.warn('pdf-lib optimization encountered an issue, continuing with input:', docErr)
+    }
+
+    // Run QPDF structural optimization
+    const optimized = await this.optimizeWithQpdf(intermediate)
+
+    const candidates = [pdfData, intermediate, optimized].filter(b => b && b.length > 0)
+    candidates.sort((a, b) => a.length - b.length)
+    return candidates[0]
   }
 
   async setMetadata(pdfData: Uint8Array, metadata: any): Promise<Uint8Array> {

@@ -318,7 +318,7 @@ const PDFCompressionTool: React.FC = () => {
       const results = await workerManager.submitJob({
         type: 'compress',
         files,
-        options: {}
+        options: { config: compressionConfig }
       })
       
       // Calculate actual compression results
@@ -346,7 +346,9 @@ const PDFCompressionTool: React.FC = () => {
         totalCompressed += fileData.byteLength
       }
       
-      const actualReduction = Math.round(((totalOriginal - totalCompressed) / totalOriginal) * 100)
+      const actualReduction = totalOriginal > totalCompressed
+        ? Math.round(((totalOriginal - totalCompressed) / totalOriginal) * 100)
+        : 0
       setCompressionResult({ original: totalOriginal, output: totalCompressed, reduction: actualReduction })
       
       updateJob(jobId, {
@@ -700,9 +702,18 @@ const PDFCompressionTool: React.FC = () => {
           <div className="tool-section">
             <h2 className="tool-section-title">Output preview</h2>
             {compressionResult ? (
-              <p role="status" className="text-sm text-[color:var(--ink-muted)]">
-                {formatFileSize(compressionResult.original)} to {formatFileSize(compressionResult.output)} ({compressionResult.reduction}% size change).
-              </p>
+              <div role="status" className="space-y-1 rounded-xl border bg-[color:var(--surface-muted)] p-3">
+                <p className="text-sm font-semibold text-[color:var(--ink)]">
+                  {compressionResult.reduction > 0
+                    ? `Reduced by ${compressionResult.reduction}% (${formatFileSize(compressionResult.original)} -> ${formatFileSize(compressionResult.output)})`
+                    : `Already optimized (${formatFileSize(compressionResult.output)})`}
+                </p>
+                {compressionResult.reduction === 0 && (
+                  <p className="text-xs text-[color:var(--ink-muted)]">
+                    This PDF is already structurally optimized. To compress image-heavy documents further, try the &quot;Maximum Compression&quot; preset.
+                  </p>
+                )}
+              </div>
             ) : (
               <p className="text-sm text-[color:var(--ink-muted)]">Output size appears after you compress the PDFs.</p>
             )}

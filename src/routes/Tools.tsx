@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -84,8 +84,8 @@ interface Tool {
 
 const tools: Tool[] = [
   { id: 'view', name: 'View PDF', description: 'Open, inspect, zoom, and search page content.', icon: Eye, category: 'viewer', component: ViewPDFTool },
-  { id: 'merge', name: 'Merge PDFs', description: 'Combine multiple PDFs into a single packet.', icon: Merge, category: 'viewer', component: EnhancedMergeTool, searchAliases: ['join', 'concatenate', 'bundle', 'append'] },
-  { id: 'split', name: 'Split PDF', description: 'Break files into ranges or separate outputs.', icon: SplitSquareHorizontal, category: 'viewer', component: SplitTool, searchAliases: ['cut', 'divide'] },
+  { id: 'merge', name: 'Merge PDFs', description: 'Combine multiple PDFs into one file in the order you choose.', icon: Merge, category: 'viewer', component: EnhancedMergeTool, searchAliases: ['join', 'concatenate', 'bundle', 'append'] },
+  { id: 'split', name: 'Split PDF', description: 'Split a PDF by page range and save the parts individually or as a ZIP.', icon: SplitSquareHorizontal, category: 'viewer', component: SplitTool, searchAliases: ['cut', 'divide', 'break', 'separate'] },
   { id: 'smart-split', name: 'Smart Split', description: 'Split by size, bookmark, or text-driven sections.', icon: SplitSquareHorizontal, category: 'viewer', component: SmartSplitterTool },
   { id: 'reorder', name: 'Reorder Pages', description: 'Resequence pages visually before export.', icon: Layers, category: 'viewer', component: ReorderPagesTool },
   { id: 'organize-pages', name: 'Organize Pages', description: 'Preview a PDF and reorder, duplicate, or delete its pages.', icon: Layout, category: 'viewer', component: OrganizePages },
@@ -99,23 +99,27 @@ const tools: Tool[] = [
   { id: 'nup', name: 'N-Up Layout', description: 'Arrange many source pages onto each output sheet.', icon: Grid3x3, category: 'layout', component: NUpLayoutTool },
   { id: 'interleave', name: 'Interleave', description: 'Alternate pages from multiple documents.', icon: Layers, category: 'layout', component: InterleaveTool },
   { id: 'posterize', name: 'Posterize', description: 'Tile oversized artwork across printable sheets.', icon: Grid3x3, category: 'layout', component: PosterizeTool },
-  { id: 'convert-to-pdf', name: 'Convert to PDF', description: 'Build PDFs from images, text, and DOCX input.', icon: Image, category: 'convert', component: ConvertToPDFTool },
-  { id: 'convert-from-pdf', name: 'Convert from PDF', description: 'Export pages to PNG, JPEG, or WebP.', icon: Image, category: 'convert', component: ConvertFromPDFTool },
+  { id: 'convert-to-pdf', name: 'Convert to PDF', description: 'Convert images, text files, and Word documents (DOCX) to PDF.', icon: Image, category: 'convert', component: ConvertToPDFTool },
+  { id: 'convert-from-pdf', name: 'Convert from PDF', description: 'Export PDF pages as PNG, JPEG (JPG), or WebP images.', icon: Image, category: 'convert', component: ConvertFromPDFTool },
   { id: 'grayscale', name: 'Grayscale', description: 'Rebuild pages with grayscale output and preview.', icon: Palette, category: 'convert', component: GrayscaleTool },
   { id: 'fill-forms', name: 'Fill Forms', description: 'Detect and populate interactive form fields.', icon: PenTool, category: 'forms', component: FillFormsTool },
   { id: 'encrypt', name: 'Encrypt PDF', description: 'Protect a PDF with AES-256 and a password to open it.', icon: Lock, category: 'security', component: EncryptPdfTool },
   { id: 'decrypt', name: 'Decrypt PDF', description: 'Use the current password to save a copy that opens without it.', icon: Unlock, category: 'security', component: DecryptPdfTool },
   { id: 'security', name: 'Security Permissions', description: 'Update printing, editing, and copying permissions with the owner password.', icon: ShieldCheck, category: 'security', component: PdfPermissionsTool },
   { id: 'metadata', name: 'Metadata', description: 'Review and edit document metadata fields.', icon: FileText, category: 'security', component: DocumentMetadataEditor },
-  { id: 'compress', name: 'Compress PDF', description: 'Optimize PDF structure and compare the resulting size.', icon: Minimize, category: 'optimize', component: PDFCompressionTool, searchAliases: ['shrink', 'reduce size', 'make smaller', 'email'] },
+  { id: 'compress', name: 'Compress PDF', description: 'Reduce PDF file size and compare the result with the original.', icon: Minimize, category: 'optimize', component: PDFCompressionTool, searchAliases: ['shrink', 'reduce size', 'make smaller', 'email'] },
   { id: 'ocr', name: 'OCR Text Recognition', description: 'Extract text from scans with confidence overlays.', icon: Scan, category: 'ocr', component: OCRTool, searchAliases: ['scanned', 'image to text'] },
-  { id: 'searchable-pdf', name: 'Searchable PDF', description: 'Add OCR text layers while preserving page appearance.', icon: Search, category: 'ocr', component: SearchablePDFTool, searchAliases: ['scanned', 'scans'] },
+  { id: 'searchable-pdf', name: 'Searchable PDF', description: 'Use OCR to make scanned PDFs searchable while preserving their appearance.', icon: Search, category: 'ocr', component: SearchablePDFTool, searchAliases: ['scanned', 'scans'] },
   { id: 'text-extraction', name: 'Text Extraction', description: 'Extract, filter, and analyze document text.', icon: FileText, category: 'ocr', component: TextExtractionTool },
   { id: 'annotations', name: 'Remove Annotations', description: 'Remove page comments, highlights, and links while keeping form fields.', icon: MessageSquare, category: 'advanced', component: RemoveAnnotationsTool },
   { id: 'remove-blank', name: 'Remove Blank Pages', description: 'Detect and review blank pages before removing them.', icon: FileX, category: 'advanced', component: RemoveBlankPagesTool },
   { id: 'batch', name: 'Batch Operations', description: 'Run a sequence of rotation and optimization steps on multiple PDFs.', icon: Layers, category: 'advanced', component: BatchOperationsTool },
   { id: 'project', name: 'Project Snapshots', description: 'Save a local copy of the session PDFs and restore them later.', icon: Settings, category: 'advanced', component: ProjectSnapshotsTool }
 ]
+
+export function getTool(id: string) {
+  return tools.find(tool => tool.id === id)
+}
 
 const categories = [
   { id: 'all', name: 'All Tools', icon: Wrench },
@@ -261,11 +265,12 @@ export function Tools() {
   const selectedCategory = categories.find(category => category.id === categoryParam)?.id ?? 'all'
   const [searchQuery, setSearchQuery] = useState('')
   const selectedTool = searchParams.get('tool')
-  const selectToolView = (category: string, tool?: string) => setSearchParams({
+  const toolParams = (category: string, tool?: string) => ({
     ...(sourceFile && { source: sourceFile.id }),
     ...(category !== 'all' && { category }),
     ...(tool && { tool })
   })
+  const selectToolView = (category: string) => setSearchParams(toolParams(category))
 
   useEffect(() => setSearchQuery(''), [sourceId])
   useEffect(() => {
@@ -286,17 +291,12 @@ export function Tools() {
   const implementedCount = tools.filter((tool) => tool.component && !tool.comingSoon).length
   const plannedCount = tools.filter((tool) => tool.comingSoon || !tool.component).length
 
-  const handleToolClick = (tool: Tool) => {
-    if (tool.comingSoon || !tool.component) return
-    selectToolView(selectedCategory, tool.id)
-  }
-
   const handleBackToTools = () => {
     selectToolView(selectedCategory)
   }
 
   if (selectedTool) {
-    const tool = tools.find((entry) => entry.id === selectedTool)
+    const tool = getTool(selectedTool)
     if (tool?.component && !tool.comingSoon) {
       if (tool.id === 'organize-pages') return <OrganizePages onBack={handleBackToTools} />
       const ToolComponent = tool.component
@@ -400,24 +400,27 @@ export function Tools() {
               {filteredTools.map(tool => {
                 const Icon = tool.icon
                 const isAvailable = !!tool.component && !tool.comingSoon
+                const cardClass = 'group grid h-full w-full grid-cols-[2.25rem_minmax(0,1fr)_1rem] items-start gap-3 rounded-xl border border-[color:var(--line)] bg-[color:var(--bg-elevated)] p-3.5 text-left transition-colors hover:border-[color:var(--accent)] hover:bg-[color:var(--bg-strong)] focus-visible:border-[color:var(--accent)] disabled:cursor-not-allowed disabled:opacity-70'
+                const cardContent = (
+                  <>
+                    <span className="grid h-9 w-9 place-items-center rounded-lg bg-[color:var(--surface-muted)] text-[color:var(--accent)]">
+                      <Icon className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-[0.94rem] font-semibold leading-snug text-[color:var(--ink)]">{tool.name}</span>
+                      <span className="mt-1 block text-sm leading-snug text-[color:var(--ink-muted)]">{tool.description}</span>
+                      {!isAvailable && <span className="mt-2 block text-xs font-semibold text-[color:var(--ink-muted)]">Planned</span>}
+                    </span>
+                    {isAvailable && <ArrowUpRight className="mt-0.5 h-4 w-4 text-[color:var(--ink-muted)] group-hover:text-[color:var(--accent)]" aria-hidden="true" />}
+                  </>
+                )
                 return (
                   <li key={tool.id} className="min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => handleToolClick(tool)}
-                      disabled={!isAvailable}
-                      className="group grid h-full w-full grid-cols-[2.25rem_minmax(0,1fr)_1rem] items-start gap-3 rounded-xl border border-[color:var(--line)] bg-[color:var(--bg-elevated)] p-3.5 text-left transition-colors hover:border-[color:var(--accent)] hover:bg-[color:var(--bg-strong)] focus-visible:border-[color:var(--accent)] disabled:cursor-not-allowed disabled:opacity-70"
-                    >
-                      <span className="grid h-9 w-9 place-items-center rounded-lg bg-[color:var(--surface-muted)] text-[color:var(--accent)]">
-                        <Icon className="h-4 w-4" aria-hidden="true" />
-                      </span>
-                      <span className="min-w-0">
-                        <span className="block text-[0.94rem] font-semibold leading-snug text-[color:var(--ink)]">{tool.name}</span>
-                        <span className="mt-1 block text-sm leading-snug text-[color:var(--ink-muted)]">{tool.description}</span>
-                        {!isAvailable && <span className="mt-2 block text-xs font-semibold text-[color:var(--ink-muted)]">Planned</span>}
-                      </span>
-                      {isAvailable && <ArrowUpRight className="mt-0.5 h-4 w-4 text-[color:var(--ink-muted)] group-hover:text-[color:var(--accent)]" aria-hidden="true" />}
-                    </button>
+                    {isAvailable ? (
+                      <Link to={{ pathname: '/tools', search: new URLSearchParams(toolParams(selectedCategory, tool.id)).toString() }} className={cardClass}>
+                        {cardContent}
+                      </Link>
+                    ) : <button type="button" disabled className={cardClass}>{cardContent}</button>}
                   </li>
                 )
               })}

@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from 'react'
 import { useDropzone, type FileRejection } from 'react-dropzone'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import {
   ArrowRight,
   CloudUpload,
@@ -180,12 +180,12 @@ export function Home() {
             { name: 'Make searchable', detail: 'Add searchable text to scans.', route: '/tools?tool=searchable-pdf', icon: ScanLine, tone: 'home-task-green' },
             { name: 'Convert to PDF', detail: 'Turn images, text, and DOCX into PDFs.', route: '/tools?tool=convert-to-pdf', icon: FileText, tone: 'home-task-amber' }
           ].map(({ icon: Icon, ...item }) => (
-            <button key={item.name} onClick={() => navigate(item.route)} className="home-task">
+            <Link key={item.name} to={item.route} className="home-task">
               <span className={`home-task-icon ${item.tone}`}><Icon className="h-5 w-5" aria-hidden="true" /></span>
               <ArrowRight className="home-task-arrow h-4 w-4" aria-hidden="true" />
               <h3>{item.name}</h3>
               <p>{item.detail}</p>
-            </button>
+            </Link>
           ))}
         </div>
       </section>
