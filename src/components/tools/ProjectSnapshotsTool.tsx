@@ -90,7 +90,7 @@ export default function ProjectSnapshotsTool() {
       <p className="text-sm text-[color:var(--ink-muted)]">A snapshot contains copies of the PDF files. Keep it private if the PDFs are private.</p>
       <p role="status" className="text-sm text-[color:var(--ink)]">{message}</p>
       {error && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{error}</p>}
-      <Link to="/editor" className="btn btn-secondary">Open editor</Link>
+      <Link to="/tools?tool=organize-pages" className="btn btn-secondary">Organize pages</Link>
     </section>
   )
 }

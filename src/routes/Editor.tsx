@@ -1,6 +1,6 @@
-import React, { useState, useCallback, useRef } from 'react'
+import React, { useState, useCallback, useEffect, useRef } from 'react'
 import { useDropzone, type FileRejection } from 'react-dropzone'
-import { Eye, FileText, FolderOpen, Info, Layers3, PanelRight, Upload } from 'lucide-react'
+import { ArrowLeft, Eye, FileText, FolderOpen, Info, Layers3, PanelRight, Upload } from 'lucide-react'
 import { useAppStore, type PDFFile } from '../state/store'
 import PDFViewer from '../components/PDFViewer'
 import PageOrganizer from '../components/PageOrganizer'
@@ -10,14 +10,21 @@ import { formatFileSize } from '../lib/fileUtils'
 import { RemoveSessionFileButton } from '../components/RemoveSessionFileButton'
 import { Link } from 'react-router-dom'
 
-const Editor: React.FC = () => {
+type PageVersion = Pick<PDFFile, 'data' | 'pageCount' | 'size' | 'thumbnail' | 'lastModified'>
+type PageHistory = { current: Uint8Array; past: PageVersion[]; future: PageVersion[] }
+const pageHistoryLimit = 5
+
+function OrganizePages({ onBack }: { onBack?: () => void }) {
   const [showDetails, setShowDetails] = useState(false)
   const [activeLeftTab, setActiveLeftTab] = useState<'files' | 'pages'>('files')
   const [mobileSection, setMobileSection] = useState<'preview' | 'files' | 'pages' | 'details'>('preview')
   const [importStatus, setImportStatus] = useState('')
   const [importErrors, setImportErrors] = useState<string[]>([])
   const [isImporting, setIsImporting] = useState(false)
+  const [pageHistories, setPageHistories] = useState(new Map<string, PageHistory>())
+  const [savingFiles, setSavingFiles] = useState(new Set<string>())
   const importInProgress = useRef(false)
+  const editsInProgress = useRef(new Set<string>())
 
   const {
     files,
@@ -93,15 +100,76 @@ const Editor: React.FC = () => {
   })
 
   const selectedFile = files.find((file: PDFFile) => file.id === activeFileId)
+  const history = selectedFile && pageHistories.get(selectedFile.id)
+  const currentHistory = history?.current === selectedFile?.data ? history : undefined
+
+  const commitPageVersion = useCallback((id: string, version: PageVersion, past: PageVersion[], future: PageVersion[]) => {
+    setPageHistories(previous => new Map(previous).set(id, { current: version.data, past, future }))
+    updateFile(id, {
+      data: version.data,
+      pageCount: version.pageCount,
+      size: version.size,
+      thumbnail: version.thumbnail,
+      lastModified: version.lastModified
+    })
+    if (useAppStore.getState().activeFileId === id) setViewerPage(1)
+  }, [setViewerPage, updateFile])
 
   const handlePagesChange = useCallback(async (pageIndices: number[]) => {
-    if (!selectedFile) return
-    const data = await workerManager.extractPages(selectedFile.data, pageIndices)
-    const pageCount = await workerManager.getPageCount(data)
-    if (pageCount !== pageIndices.length) throw new Error('The edited PDF has an unexpected page count.')
-    updateFile(selectedFile.id, { data, pageCount, size: data.byteLength, thumbnail: undefined, lastModified: Date.now() })
-    if (useAppStore.getState().activeFileId === selectedFile.id) setViewerPage(1)
-  }, [selectedFile, setViewerPage, updateFile])
+    if (!selectedFile || editsInProgress.current.has(selectedFile.id)) return
+    const { id } = selectedFile
+    if (useAppStore.getState().files.find(file => file.id === id)?.data !== selectedFile.data) return
+    editsInProgress.current.add(id)
+    setSavingFiles(new Set(editsInProgress.current))
+    try {
+      const data = await workerManager.extractPages(selectedFile.data, pageIndices)
+      const pageCount = await workerManager.getPageCount(data)
+      if (pageCount !== pageIndices.length) throw new Error('The edited PDF has an unexpected page count.')
+      if (useAppStore.getState().files.find(file => file.id === id)?.data !== selectedFile.data) {
+        throw new Error('The original PDF changed while editing.')
+      }
+      const past = [...(currentHistory?.past ?? []), selectedFile].slice(-pageHistoryLimit)
+      commitPageVersion(id, { data, pageCount, size: data.byteLength, lastModified: Date.now() }, past, [])
+    } finally {
+      editsInProgress.current.delete(id)
+      setSavingFiles(new Set(editsInProgress.current))
+    }
+  }, [commitPageVersion, currentHistory, selectedFile])
+
+  const restorePageVersion = useCallback((direction: 'undo' | 'redo') => {
+    if (!selectedFile || !currentHistory || editsInProgress.current.has(selectedFile.id)) return
+    const { id } = selectedFile
+    if (useAppStore.getState().files.find(file => file.id === id)?.data !== selectedFile.data) return
+    const { past, future } = currentHistory
+    if (direction === 'undo') {
+      const version = past[past.length - 1]
+      if (version) commitPageVersion(id, version, past.slice(0, -1), [selectedFile, ...future])
+    } else {
+      const [version, ...remaining] = future
+      if (version) commitPageVersion(id, version, [...past, selectedFile], remaining)
+    }
+  }, [commitPageVersion, currentHistory, selectedFile])
+
+  const canUndo = !!currentHistory?.past.length
+  const canRedo = !!currentHistory?.future.length
+  const isSaving = !!selectedFile && savingFiles.has(selectedFile.id)
+  useEffect(() => {
+    if (isSaving || (!canUndo && !canRedo)) return
+    const handleHistoryShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || (!event.ctrlKey && !event.metaKey)) return
+      if (event.target instanceof HTMLElement && event.target.closest('input, textarea, select, [contenteditable]')) return
+      const key = event.key.toLowerCase()
+      if (canUndo && key === 'z' && !event.shiftKey) {
+        event.preventDefault()
+        restorePageVersion('undo')
+      } else if (canRedo && ((key === 'z' && event.shiftKey) || key === 'y')) {
+        event.preventDefault()
+        restorePageVersion('redo')
+      }
+    }
+    window.addEventListener('keydown', handleHistoryShortcut)
+    return () => window.removeEventListener('keydown', handleHistoryShortcut)
+  }, [canRedo, canUndo, isSaving, restorePageVersion])
 
   const selectedFileAsFile = React.useMemo(() => {
     if (!selectedFile || selectedFile.requiresPassword) return undefined
@@ -123,10 +191,16 @@ const Editor: React.FC = () => {
   return (
     <div className="page-shell pt-4">
       <input {...getInputProps({ 'aria-label': 'Upload PDF files' })} />
+      {onBack && (
+        <button type="button" onClick={onBack} className="btn btn-secondary mb-4">
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          Browse PDF tools
+        </button>
+      )}
       <header className="mb-4 flex flex-wrap items-end justify-between gap-4">
         <div className="min-w-0">
-          <h1 className="text-3xl text-[color:var(--ink)] sm:text-4xl">PDF editor</h1>
-          <p className="mt-1 text-sm text-[color:var(--ink-muted)]">Review documents and organize their pages.</p>
+          <h1 className="text-3xl text-[color:var(--ink)] sm:text-4xl">Organize Pages</h1>
+          <p className="mt-1 text-sm text-[color:var(--ink-muted)]">Preview, reorder, duplicate, or delete PDF pages.</p>
         </div>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => setShowDetails(value => !value)} className="btn btn-secondary hidden min-h-11 lg:inline-flex" aria-expanded={showDetails}>
@@ -147,7 +221,7 @@ const Editor: React.FC = () => {
         </ul>
       )}
 
-      <div role="group" aria-label="Editor view" className="mb-3 grid grid-cols-4 gap-1 rounded-xl border bg-[color:var(--bg-elevated)] p-1 lg:hidden">
+      <div role="group" aria-label="Organizer view" className="mb-3 grid grid-cols-4 gap-1 rounded-xl border bg-[color:var(--bg-elevated)] p-1 lg:hidden">
         {mobileTabs.map(({ id, label, icon: Icon }) => (
           <button
             key={id}
@@ -224,6 +298,11 @@ const Editor: React.FC = () => {
                       </span>
                     </button>
                     <RemoveSessionFileButton name={file.name} onRemove={() => {
+                      setPageHistories(previous => {
+                        const next = new Map(previous)
+                        next.delete(file.id)
+                        return next
+                      })
                       removeFile(file.id)
                       setImportStatus(`Removed ${file.name} from the session.`)
                     }} />
@@ -231,7 +310,14 @@ const Editor: React.FC = () => {
                 ))}
               </div>
             ) : (
-              <PageOrganizer key={selectedFile?.id} file={selectedFileAsFile} onPagesChange={handlePagesChange} />
+              <PageOrganizer
+                key={selectedFile?.id}
+                file={selectedFileAsFile}
+                isSaving={isSaving}
+                onPagesChange={handlePagesChange}
+                onUndo={canUndo ? () => restorePageVersion('undo') : undefined}
+                onRedo={canRedo ? () => restorePageVersion('redo') : undefined}
+              />
             )}
           </div>
         </aside>
@@ -297,4 +383,4 @@ const Editor: React.FC = () => {
   )
 }
 
-export default Editor
+export default OrganizePages

@@ -1,7 +1,9 @@
 import { useToolFile } from '../ToolFilesContext'
 import React, { useState, useRef, useCallback, useEffect } from 'react'
-import { Upload, Eye, ZoomIn, ZoomOut, RotateCw, Download, ChevronLeft, ChevronRight, Maximize2, Minimize2, Search, FileText, Info, Layers, Navigation, AlertCircle } from 'lucide-react'
-import { useAppStore } from '../../state/store'
+import type { PDFDocumentProxy } from 'pdfjs-dist'
+import { Upload, Eye, ZoomIn, ZoomOut, RotateCw, Download, ChevronLeft, ChevronRight, Search, FileText, Info, Layers, AlertCircle } from 'lucide-react'
+import { loadPDFDocument, getPageThumbnail } from '../../lib/pdf'
+import { renderPdfPreview } from '../../lib/pdfPreview'
 
 interface ViewerState {
   currentPage: number
@@ -19,12 +21,14 @@ const ViewPDFTool: React.FC = () => {
   const [isDragOver, setIsDragOver] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [pdfDocument, setPdfDocument] = useState<any>(null)
-  const [pageCanvas, setPageCanvas] = useState<HTMLCanvasElement | null>(null)
+  const [loaded, setLoaded] = useState<{ file: File; document: PDFDocumentProxy } | null>(null)
+  const pdfDocument = loaded?.file === selectedFile ? loaded?.document : undefined
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState<any[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const canvasContainerRef = useRef<HTMLDivElement>(null)
+  const [viewportWidth, setViewportWidth] = useState(0)
   const [thumbnails, setThumbnails] = useState<string[]>([])
 
   const [viewerState, setViewerState] = useState<ViewerState>({
@@ -38,151 +42,143 @@ const ViewPDFTool: React.FC = () => {
     showInfo: false
   })
 
-  const { addFile } = useAppStore()
-
-  const loadFile = async (file: File) => {
+  const loadFile = (file: File) => {
     if (file.type !== 'application/pdf') {
       setError('Please select a PDF file')
       return
     }
 
+    if (file === selectedFile) return
     setSelectedFile(file)
     setError(null)
     setIsLoading(true)
-
-    try {
-      const arrayBuffer = await file.arrayBuffer()
-      const uint8Array = new Uint8Array(arrayBuffer)
-      const { loadPDFDocument } = await import('../../lib/pdf')
-      const doc = await loadPDFDocument(uint8Array)
-
-      setPdfDocument(doc)
-      setViewerState(prev => ({
-        ...prev,
-        totalPages: doc.numPages,
-        currentPage: 1
-      }))
-
-      // Generate thumbnails for first few pages
-      await generateThumbnails(doc)
-
-      // Render first page
-      await renderPage(doc, 1)
-
-    } catch (error) {
-      console.error('Error loading PDF:', error)
-      setError('Failed to load PDF. The file might be corrupted or encrypted.')
-    } finally {
-      setIsLoading(false)
-    }
+    setThumbnails([])
+    setViewerState(prev => ({ ...prev, totalPages: 0, currentPage: 1, rotation: 0 }))
   }
 
   const handleFileSelect = useToolFile(loadFile)
 
-  const generateThumbnails = async (doc: any) => {
-    try {
-      const { getPageThumbnail } = await import('../../lib/pdf')
-      const thumbs: string[] = []
-      const maxThumbs = Math.min(doc.numPages, 20) // Limit to first 20 pages for performance
+  useEffect(() => {
+    if (!selectedFile) return
+    let cancelled = false
+    let doc: PDFDocumentProxy | undefined
 
-      for (let i = 1; i <= maxThumbs; i++) {
-        try {
-          const page = await doc.getPage(i)
-          const thumbnail = await getPageThumbnail(page, 150)
-          thumbs.push(thumbnail)
-        } catch (error) {
-          console.error(`Error generating thumbnail for page ${i}:`, error)
-          thumbs.push('') // Placeholder for failed thumbnail
+    const openFile = async () => {
+      try {
+        const data = new Uint8Array(await selectedFile.arrayBuffer())
+        if (cancelled) return
+        doc = await loadPDFDocument(data)
+        if (cancelled) {
+          await doc.destroy()
+          return
         }
+        const totalPages = doc.numPages
+        setLoaded({ file: selectedFile, document: doc })
+        setViewerState(prev => ({ ...prev, totalPages }))
+      } catch (error) {
+        if (cancelled) return
+        console.error('Error loading PDF:', error)
+        setError('Failed to load PDF. The file might be corrupted or encrypted.')
+      } finally {
+        if (!cancelled) setIsLoading(false)
+      }
+    }
+
+    void openFile()
+    return () => {
+      cancelled = true
+      if (doc) void doc.destroy().catch(console.error)
+    }
+  }, [selectedFile])
+
+  useEffect(() => {
+    if (!pdfDocument || !viewerState.showThumbnails || thumbnails.length) return
+    let cancelled = false
+
+    const generateThumbnails = async () => {
+      const thumbs: string[] = []
+      for (let page = 1; page <= Math.min(pdfDocument.numPages, 20); page++) {
+        try {
+          thumbs.push(await getPageThumbnail(await pdfDocument.getPage(page), 150))
+        } catch (error) {
+          if (cancelled) return
+          console.error(`Error generating thumbnail for page ${page}:`, error)
+          thumbs.push('')
+        }
+        if (cancelled) return
       }
       setThumbnails(thumbs)
-    } catch (error) {
-      console.error('Error generating thumbnails:', error)
     }
-  }
 
-    const renderPage = async (doc: any, pageNumber: number) => {
-    if (!doc || !canvasRef.current) return
+    void generateThumbnails()
+    return () => { cancelled = true }
+  }, [pdfDocument, thumbnails.length, viewerState.showThumbnails])
 
-    try {
-      const { getPageThumbnail } = await import('../../lib/pdf')
-      const page = await doc.getPage(pageNumber)
-      const canvas = canvasRef.current
-      const context = canvas.getContext('2d')
+  useEffect(() => {
+    const viewport = viewportRef.current
+    if (!pdfDocument || !viewport) return
+    const observer = new ResizeObserver(([entry]) => setViewportWidth(entry.contentRect.width))
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [pdfDocument])
 
-      if (!context) return
+  const { currentPage, fitMode, rotation, zoom } = viewerState
+  useEffect(() => {
+    const container = canvasContainerRef.current
+    if (!pdfDocument || !container || viewportWidth <= 0) return
+    let cancelled = false
+    let rendering: ReturnType<typeof renderPdfPreview> | undefined
+    setError(null)
+    container.replaceChildren()
 
-      // Calculate scale based on zoom and fit mode
-      const viewport = page.getViewport({ scale: 1, rotation: viewerState.rotation })
-      let scale = viewerState.zoom / 100
+    const renderPage = async () => {
+      try {
+        const page = await pdfDocument.getPage(currentPage)
+        if (cancelled) return
+        const pageRotation = (page.rotate + rotation) % 360
+        const natural = page.getViewport({ scale: 1, rotation: pageRotation })
+        const widthScale = viewportWidth / natural.width
+        const availableHeight = (viewportRef.current?.clientHeight ?? 32) - 32
+        const heightScale = (availableHeight > 0 ? availableHeight : 600) / natural.height
+        let scale = zoom / 100
+        if (fitMode === 'width') scale = widthScale
+        if (fitMode === 'height') scale = heightScale
+        if (fitMode === 'page') scale = Math.min(widthScale, heightScale)
 
-      if (viewerState.fitMode === 'width') {
-        scale = (canvas.parentElement?.clientWidth || 800) / viewport.width
-      } else if (viewerState.fitMode === 'height') {
-        scale = (canvas.parentElement?.clientHeight || 600) / viewport.height
-      } else if (viewerState.fitMode === 'page') {
-        const containerWidth = canvas.parentElement?.clientWidth || 800
-        const containerHeight = canvas.parentElement?.clientHeight || 600
-        scale = Math.min(containerWidth / viewport.width, containerHeight / viewport.height)
+        const viewport = page.getViewport({ scale, rotation: pageRotation })
+        rendering = renderPdfPreview(page, viewport, `PDF page ${currentPage} of ${pdfDocument.numPages}`)
+        await rendering.ready
+        if (!cancelled) container.replaceChildren(rendering.preview)
+      } catch (error) {
+        if (cancelled) return
+        console.error('Error rendering page:', error)
+        setError(`Failed to render page ${currentPage}`)
       }
-
-      const scaledViewport = page.getViewport({ scale, rotation: viewerState.rotation })
-      
-      canvas.width = scaledViewport.width
-      canvas.height = scaledViewport.height
-      canvas.style.width = scaledViewport.width + 'px'
-      canvas.style.height = scaledViewport.height + 'px'
-
-      // Clear canvas
-      context.clearRect(0, 0, canvas.width, canvas.height)
-
-      // Render page
-      const renderContext: any = {
-        canvasContext: context,
-        viewport: scaledViewport,
-        canvas
-      }
-
-      await page.render(renderContext).promise
-      setPageCanvas(canvas)
-
-    } catch (error) {
-      console.error('Error rendering page:', error)
-      setError(`Failed to render page ${pageNumber}`)
     }
-  }
 
-  const handlePageChange = async (newPage: number) => {
+    void renderPage()
+    return () => {
+      cancelled = true
+      rendering?.cancel()
+    }
+  }, [pdfDocument, currentPage, fitMode, rotation, zoom, viewportWidth])
+
+  const handlePageChange = (newPage: number) => {
     if (!pdfDocument || newPage < 1 || newPage > viewerState.totalPages) return
-
     setViewerState(prev => ({ ...prev, currentPage: newPage }))
-    await renderPage(pdfDocument, newPage)
   }
 
-  const handleZoomChange = async (newZoom: number) => {
+  const handleZoomChange = (newZoom: number) => {
     const clampedZoom = Math.max(25, Math.min(500, newZoom))
     setViewerState(prev => ({ ...prev, zoom: clampedZoom, fitMode: 'auto' }))
-
-    if (pdfDocument) {
-      await renderPage(pdfDocument, viewerState.currentPage)
-    }
   }
 
-  const handleRotation = async () => {
-    const newRotation = (viewerState.rotation + 90) % 360
-    setViewerState(prev => ({ ...prev, rotation: newRotation }))
-
-    if (pdfDocument) {
-      await renderPage(pdfDocument, viewerState.currentPage)
-    }
+  const handleRotation = () => {
+    setViewerState(prev => ({ ...prev, rotation: (prev.rotation + 90) % 360 }))
   }
 
-  const handleFitModeChange = async (newFitMode: 'width' | 'height' | 'page' | 'auto') => {
+  const handleFitModeChange = (newFitMode: ViewerState['fitMode']) => {
     setViewerState(prev => ({ ...prev, fitMode: newFitMode }))
-
-    if (pdfDocument) {
-      await renderPage(pdfDocument, viewerState.currentPage)
-    }
   }
 
   const handleSearch = async () => {
@@ -204,7 +200,8 @@ const ViewPDFTool: React.FC = () => {
       setSearchResults(results)
 
       if (results.length > 0) {
-        await handlePageChange(results[0].pageNumber)
+        setError(null)
+        handlePageChange(results[0].pageNumber)
       } else {
         setError(`No matches found for "${searchQuery}"`)
       }
@@ -223,7 +220,7 @@ const ViewPDFTool: React.FC = () => {
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -302,7 +299,7 @@ const ViewPDFTool: React.FC = () => {
     <div className="h-full flex flex-col">
       {/* Header */}
       <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center space-x-3">
             <div className="w-10 h-10 bg-blue-100 dark:bg-blue-900 rounded-lg flex items-center justify-center">
               <Eye className="w-6 h-6 text-blue-600 dark:text-blue-400" />
@@ -338,11 +335,12 @@ const ViewPDFTool: React.FC = () => {
               </button>
 
               <button
+                type="button"
                 onClick={handleDownload}
                 className="flex items-center px-3 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
               >
-                <Download className="w-4 h-4 mr-2" />
-                Download
+                <Download className="w-4 h-4 mr-2" aria-hidden="true" />
+                Download original
               </button>
             </div>
           )}
@@ -385,7 +383,7 @@ const ViewPDFTool: React.FC = () => {
         )}
 
         {/* Main Content */}
-        <div className="flex-1 flex flex-col">
+        <div className="min-w-0 flex-1 flex flex-col">
           {!selectedFile ? (
             /* File Upload */
             <div className="flex-1 flex items-center justify-center p-8">
@@ -469,7 +467,7 @@ const ViewPDFTool: React.FC = () => {
 
                   <select
                     value={viewerState.fitMode}
-                    onChange={(e) => handleFitModeChange(e.target.value as any)}
+                    onChange={(e) => handleFitModeChange(e.target.value as ViewerState['fitMode'])}
                     className="px-2 py-1 text-sm border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700"
                   >
                     <option value="auto">{viewerState.zoom}%</option>
@@ -486,10 +484,13 @@ const ViewPDFTool: React.FC = () => {
                   </button>
 
                   <button
+                    type="button"
                     onClick={handleRotation}
                     className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700"
+                    title="Rotate preview"
+                    aria-label="Rotate preview"
                   >
-                    <RotateCw className="w-4 h-4" />
+                    <RotateCw className="w-4 h-4" aria-hidden="true" />
                   </button>
                 </div>
 
@@ -517,17 +518,17 @@ const ViewPDFTool: React.FC = () => {
               </div>
 
               {/* PDF Canvas */}
-              <div className="flex-1 overflow-auto bg-gray-100 dark:bg-gray-900 p-4">
-                <div className="flex justify-center">
+              <div ref={viewportRef} className="min-h-0 flex-1 overflow-auto bg-gray-100 dark:bg-gray-900 p-4">
+                <div className="w-max min-w-full">
                   {isLoading ? (
-                    <div className="flex items-center justify-center h-64">
+                    <div role="status" className="flex items-center justify-center h-64">
                       <div className="text-center">
                         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto mb-4"></div>
                         <p className="text-gray-600 dark:text-gray-400">Loading PDF...</p>
                       </div>
                     </div>
                   ) : error ? (
-                    <div className="flex items-center justify-center h-64">
+                    <div role="alert" className={`flex items-center justify-center ${pdfDocument ? 'py-4' : 'h-64'}`}>
                       <div className="text-center">
                         <div className="w-12 h-12 bg-red-100 dark:bg-red-900 rounded-full flex items-center justify-center mx-auto mb-4">
                           <AlertCircle className="w-6 h-6 text-red-600 dark:text-red-400" />
@@ -535,13 +536,8 @@ const ViewPDFTool: React.FC = () => {
                         <p className="text-red-600 dark:text-red-400">{error}</p>
                       </div>
                     </div>
-                  ) : (
-                    <canvas
-                      ref={canvasRef}
-                      className="border border-gray-300 dark:border-gray-600 shadow-lg bg-white"
-                      style={{ maxWidth: '100%', height: 'auto' }}
-                    />
-                  )}
+                  ) : null}
+                  <div ref={canvasContainerRef} className={isLoading || !pdfDocument ? 'hidden' : 'flex justify-center'} />
                 </div>
               </div>
             </>
@@ -569,7 +565,7 @@ const ViewPDFTool: React.FC = () => {
                 <div className="space-y-1 text-xs text-gray-600 dark:text-gray-400">
                   <div><span className="font-medium">Current Page:</span> {viewerState.currentPage}</div>
                   <div><span className="font-medium">Zoom:</span> {viewerState.zoom}%</div>
-                  <div><span className="font-medium">Rotation:</span> {viewerState.rotation}°</div>
+                  <div><span className="font-medium">Preview rotation:</span> {viewerState.rotation}°</div>
                   <div><span className="font-medium">Fit Mode:</span> {viewerState.fitMode}</div>
                 </div>
               </div>

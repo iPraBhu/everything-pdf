@@ -1,4 +1,5 @@
 import { useToolFile } from '../ToolFilesContext'
+import { ZipDownloadButton } from '../ZipDownloadButton'
 import React, { useState, useRef, useCallback } from 'react'
 import { Upload, Image, RefreshCw, AlertCircle, Eye, Download, Trash2, FileImage } from 'lucide-react'
 import { useJobsStore } from '../../state/jobs'
@@ -258,7 +259,10 @@ const ConvertFromPDFTool: React.FC = () => {
           {errorMessage && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{errorMessage}</p>}
           {outputs.length > 0 && (
             <div className="space-y-2">
-              <p role="status">{outputs.length} {outputs.length === 1 ? 'image is' : 'images are'} ready to download.</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p role="status">{outputs.length} {outputs.length === 1 ? 'image is' : 'images are'} ready to download.</p>
+                <ZipDownloadButton files={outputs} filename="pdf-images.zip" />
+              </div>
               <ul className="space-y-2">
                 {outputs.map(file => (
                   <li key={file.name}>

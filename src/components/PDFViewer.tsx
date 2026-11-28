@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react'
-import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
+import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { ZoomIn, ZoomOut, RotateCw, ChevronLeft, ChevronRight, Download, Maximize2, FileText } from 'lucide-react'
 import { useAppStore } from '../state/store'
 
 import { loadPDFDocument } from '../lib/pdf'
+import { renderPdfPreview } from '../lib/pdfPreview'
 
 interface PDFViewerProps {
   file?: File
@@ -81,7 +82,7 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
     const container = canvasContainerRef.current
     if (!pdfDoc || !container || viewportWidth <= 32) return
     let cancelled = false
-    let task: RenderTask | undefined
+    let rendering: ReturnType<typeof renderPdfPreview> | undefined
     container.replaceChildren()
     setRenderError(false)
 
@@ -93,17 +94,9 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
         const naturalWidth = page.getViewport({ scale: 1, rotation: pageRotation }).width
         const fitScale = Math.min(1, (viewportWidth - 32) / naturalWidth)
         const viewport = page.getViewport({ scale: fitScale * viewerZoom, rotation: pageRotation })
-        const canvas = document.createElement('canvas')
-        const context = canvas.getContext('2d')
-        if (!context) throw new Error('Canvas rendering is unavailable.')
-        canvas.height = viewport.height
-        canvas.width = viewport.width
-        canvas.className = 'block max-w-none bg-white shadow-md ring-1 ring-black/10'
-        canvas.setAttribute('role', 'img')
-        canvas.setAttribute('aria-label', `PDF page ${viewerPage} of ${totalPages}`)
-        task = page.render({ canvasContext: context, viewport, canvas })
-        await task.promise
-        if (!cancelled) container.replaceChildren(canvas)
+        rendering = renderPdfPreview(page, viewport, `PDF page ${viewerPage} of ${totalPages}`)
+        await rendering.ready
+        if (!cancelled) container.replaceChildren(rendering.preview)
       } catch (error) {
         if (cancelled) return
         console.error('Error rendering PDF page:', error)
@@ -114,7 +107,7 @@ export const PDFViewer: React.FC<PDFViewerProps> = ({
     void renderPage()
     return () => {
       cancelled = true
-      task?.cancel()
+      rendering?.cancel()
     }
   }, [pdfDoc, rotation, totalPages, viewerPage, viewerZoom, viewportWidth])
 

@@ -35,9 +35,9 @@ function upsertLink(rel: string, href: string) {
 }
 
 function getSeoConfig(pathname: string, search: string): SeoConfig {
-  if (pathname === '/tools') {
+  if (pathname === '/tools' || pathname === '/editor') {
     const params = new URLSearchParams(search)
-    const tool = params.get('tool')
+    const tool = pathname === '/editor' ? 'organize-pages' : params.get('tool')
 
     if (tool) {
       return {
@@ -88,22 +88,6 @@ function getSeoConfig(pathname: string, search: string): SeoConfig {
         name: `${siteName} Help`,
         url: `${siteUrl}/help`,
         description: `Learn how to use ${siteName} for PDF viewing, editing, OCR, conversion, and layout work while keeping files local to your browser.`
-      }
-    }
-  }
-
-  if (pathname === '/editor') {
-    return {
-      title: `PDF Editor | ${siteName}`,
-      description: `Open and work on PDFs in the ${siteName} editor with local browser-side processing.`,
-      canonical: `${siteUrl}/editor`,
-      robots: 'noindex,follow',
-      schema: {
-        '@context': 'https://schema.org',
-        '@type': 'WebPage',
-        name: `${siteName} Editor`,
-        url: `${siteUrl}/editor`,
-        description: `Open and work on PDFs in the ${siteName} editor with local browser-side processing.`
       }
     }
   }

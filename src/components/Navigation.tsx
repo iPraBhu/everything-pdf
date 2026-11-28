@@ -1,5 +1,5 @@
 import { NavLink, Link } from 'react-router-dom'
-import { Home, LayoutGrid, PanelsTopLeft, CircleHelp, Moon, Sun, Monitor } from 'lucide-react'
+import { Home, LayoutGrid, CircleHelp, Moon, Sun, Monitor } from 'lucide-react'
 import { useTheme } from './ThemeProvider'
 import { BrandMark } from './BrandMark'
 import { SessionFilesPanel } from './SessionFilesPanel'
@@ -9,7 +9,6 @@ const themeIcons = { light: Sun, dark: Moon, system: Monitor } as const
 const navItems = [
   { name: 'Home', path: '/', icon: Home },
   { name: 'Tools', path: '/tools', icon: LayoutGrid },
-  { name: 'Editor', path: '/editor', icon: PanelsTopLeft },
   { name: 'Help', path: '/help', icon: CircleHelp }
 ]
 

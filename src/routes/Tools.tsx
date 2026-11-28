@@ -69,6 +69,7 @@ import { ToolFilesContext } from '../components/ToolFilesContext'
 import { RemoveSessionFileButton } from '../components/RemoveSessionFileButton'
 import { ToolResults } from '../components/ToolResults'
 import { ToolResultsContext } from '../components/ToolResultsContext'
+import OrganizePages from './Editor'
 
 interface Tool {
   id: string
@@ -78,14 +79,16 @@ interface Tool {
   category: string
   component?: ComponentType
   comingSoon?: boolean
+  searchAliases?: string[]
 }
 
 const tools: Tool[] = [
   { id: 'view', name: 'View PDF', description: 'Open, inspect, zoom, and search page content.', icon: Eye, category: 'viewer', component: ViewPDFTool },
-  { id: 'merge', name: 'Merge PDFs', description: 'Combine multiple PDFs into a single packet.', icon: Merge, category: 'viewer', component: EnhancedMergeTool },
-  { id: 'split', name: 'Split PDF', description: 'Break files into ranges or separate outputs.', icon: SplitSquareHorizontal, category: 'viewer', component: SplitTool },
+  { id: 'merge', name: 'Merge PDFs', description: 'Combine multiple PDFs into a single packet.', icon: Merge, category: 'viewer', component: EnhancedMergeTool, searchAliases: ['join', 'concatenate', 'bundle', 'append'] },
+  { id: 'split', name: 'Split PDF', description: 'Break files into ranges or separate outputs.', icon: SplitSquareHorizontal, category: 'viewer', component: SplitTool, searchAliases: ['cut', 'divide'] },
   { id: 'smart-split', name: 'Smart Split', description: 'Split by size, bookmark, or text-driven sections.', icon: SplitSquareHorizontal, category: 'viewer', component: SmartSplitterTool },
   { id: 'reorder', name: 'Reorder Pages', description: 'Resequence pages visually before export.', icon: Layers, category: 'viewer', component: ReorderPagesTool },
+  { id: 'organize-pages', name: 'Organize Pages', description: 'Preview a PDF and reorder, duplicate, or delete its pages.', icon: Layout, category: 'viewer', component: OrganizePages },
   { id: 'extract', name: 'Extract Pages', description: 'Pull selected pages into a new document.', icon: FileDown, category: 'viewer', component: ExtractPagesTool },
   { id: 'advanced-extract', name: 'Advanced Extract', description: 'Target pages by criteria and repeated patterns.', icon: FileDown, category: 'viewer', component: AdvancedPageExtractionTool },
   { id: 'rotate', name: 'Rotate Pages', description: 'Apply page rotation in focused or bulk passes.', icon: RotateCw, category: 'edit', component: RotatePagesTool },
@@ -104,9 +107,9 @@ const tools: Tool[] = [
   { id: 'decrypt', name: 'Decrypt PDF', description: 'Use the current password to save a copy that opens without it.', icon: Unlock, category: 'security', component: DecryptPdfTool },
   { id: 'security', name: 'Security Permissions', description: 'Update printing, editing, and copying permissions with the owner password.', icon: ShieldCheck, category: 'security', component: PdfPermissionsTool },
   { id: 'metadata', name: 'Metadata', description: 'Review and edit document metadata fields.', icon: FileText, category: 'security', component: DocumentMetadataEditor },
-  { id: 'compress', name: 'Compress PDF', description: 'Optimize PDF structure and compare the resulting size.', icon: Minimize, category: 'optimize', component: PDFCompressionTool },
-  { id: 'ocr', name: 'OCR Text Recognition', description: 'Extract text from scans with confidence overlays.', icon: Scan, category: 'ocr', component: OCRTool },
-  { id: 'searchable-pdf', name: 'Searchable PDF', description: 'Add OCR text layers while preserving page appearance.', icon: Search, category: 'ocr', component: SearchablePDFTool },
+  { id: 'compress', name: 'Compress PDF', description: 'Optimize PDF structure and compare the resulting size.', icon: Minimize, category: 'optimize', component: PDFCompressionTool, searchAliases: ['shrink', 'reduce size', 'make smaller', 'email'] },
+  { id: 'ocr', name: 'OCR Text Recognition', description: 'Extract text from scans with confidence overlays.', icon: Scan, category: 'ocr', component: OCRTool, searchAliases: ['scanned', 'image to text'] },
+  { id: 'searchable-pdf', name: 'Searchable PDF', description: 'Add OCR text layers while preserving page appearance.', icon: Search, category: 'ocr', component: SearchablePDFTool, searchAliases: ['scanned', 'scans'] },
   { id: 'text-extraction', name: 'Text Extraction', description: 'Extract, filter, and analyze document text.', icon: FileText, category: 'ocr', component: TextExtractionTool },
   { id: 'annotations', name: 'Remove Annotations', description: 'Remove page comments, highlights, and links while keeping form fields.', icon: MessageSquare, category: 'advanced', component: RemoveAnnotationsTool },
   { id: 'remove-blank', name: 'Remove Blank Pages', description: 'Detect and review blank pages before removing them.', icon: FileX, category: 'advanced', component: RemoveBlankPagesTool },
@@ -274,7 +277,7 @@ export function Tools() {
     const matchesCategory = selectedCategory === 'all' || tool.category === selectedCategory
     const terms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
     const category = categories.find(entry => entry.id === tool.category)?.name
-    const searchable = [tool.name, tool.description, category].join(' ').toLowerCase()
+    const searchable = [tool.name, tool.description, category, ...(tool.searchAliases ?? [])].join(' ').toLowerCase()
     const matchesSearch = terms.every(term => searchable.includes(term))
     return matchesCategory && matchesSearch
   }), [searchQuery, selectedCategory, sourceFile])
@@ -295,6 +298,7 @@ export function Tools() {
   if (selectedTool) {
     const tool = tools.find((entry) => entry.id === selectedTool)
     if (tool?.component && !tool.comingSoon) {
+      if (tool.id === 'organize-pages') return <OrganizePages onBack={handleBackToTools} />
       const ToolComponent = tool.component
       return (
         <div className="page-shell">

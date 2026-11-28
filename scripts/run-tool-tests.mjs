@@ -134,6 +134,25 @@ function printSummary(summary) {
   }
 }
 
+function readStoredZip(bytes) {
+  const files = new Map()
+  let offset = 0
+  while (bytes.readUInt32LE(offset) === 0x04034b50) {
+    assert.equal(bytes.readUInt16LE(offset + 8), 0, 'Expected an uncompressed ZIP entry.')
+    const size = bytes.readUInt32LE(offset + 18)
+    const nameLength = bytes.readUInt16LE(offset + 26)
+    const extraLength = bytes.readUInt16LE(offset + 28)
+    const nameStart = offset + 30
+    const dataStart = nameStart + nameLength + extraLength
+    const name = bytes.toString('utf8', nameStart, nameStart + nameLength)
+    files.set(name, bytes.subarray(dataStart, dataStart + size))
+    offset = dataStart + size
+  }
+  assert.equal(bytes.readUInt32LE(offset), 0x02014b50, 'ZIP should contain a central directory.')
+  assert.equal(bytes.readUInt32LE(bytes.length - 22), 0x06054b50, 'ZIP should end with a directory record.')
+  return files
+}
+
 async function checkSplitUploadAndDownload(browser, port) {
   const page = await browser.newPage()
   page.setDefaultTimeout(15_000)
@@ -158,14 +177,30 @@ async function checkSplitUploadAndDownload(browser, port) {
     assert(await split.isDisabled(), 'Invalid page ranges must block export.')
     await range.fill('2-3')
     await page.getByText('File 1: Pages 2-3').waitFor()
+    await page.getByRole('button', { name: 'Add Range' }).click()
+    await page.getByRole('textbox', { name: 'Page range 2' }).fill('1')
     await split.click()
+    const results = page.getByRole('region', { name: 'Results' })
+    const firstName = 'source_part_1_2-3.pdf'
+    const secondName = 'source_part_2_1-1.pdf'
     const [download] = await Promise.all([
       page.waitForEvent('download'),
-      page.getByRole('region', { name: 'Results' }).getByRole('button', { name: 'Download', exact: true }).click()
+      results.getByRole('listitem').filter({ hasText: firstName }).getByRole('button', { name: 'Download', exact: true }).click()
     ])
-    const output = await PDFDocument.load(readFileSync(await download.path()))
+    const originalDownload = readFileSync(await download.path())
+    const output = await PDFDocument.load(originalDownload)
     assert.deepEqual(output.getPages().map(pdfPage => pdfPage.getWidth()), [300, 400])
-    console.log('PASS split UI - Recovered from an unreadable upload, rejected an invalid range, and downloaded pages 2-3.')
+    const [archive] = await Promise.all([
+      page.waitForEvent('download'),
+      results.getByRole('button', { name: 'Download all as ZIP' }).click()
+    ])
+    assert.equal(archive.suggestedFilename(), 'pdf-results.zip')
+    const zip = readStoredZip(readFileSync(await archive.path()))
+    assert.deepEqual([...zip.keys()].sort(), [firstName, secondName])
+    assert.deepEqual(zip.get(firstName), originalDownload)
+    const second = await PDFDocument.load(zip.get(secondName))
+    assert.deepEqual(second.getPages().map(pdfPage => pdfPage.getWidth()), [200])
+    console.log('PASS split UI - Rejected an invalid range and verified individual PDF and ZIP downloads.')
   } finally {
     await page.close()
   }
@@ -249,12 +284,13 @@ async function checkSharedToolFiles(browser, port) {
     await page.getByLabel('Session PDF').locator('option', { hasText: 'from-tool.pdf' }).waitFor({ state: 'attached' })
 
     const nav = page.getByRole('navigation', { name: 'Main navigation' })
-    await nav.getByRole('link', { name: 'Editor' }).click()
+    await nav.getByRole('link', { name: 'Tools' }).click()
+    await page.getByRole('button', { name: /^Organize Pages/ }).click()
     const preview = page.getByRole('region', { name: 'Document preview' })
     await preview.locator('canvas[width="280"]').waitFor()
     await page.getByRole('button', { name: 'Remove from-tool.pdf from session' }).click()
     await preview.getByRole('heading', { name: 'Open a PDF to begin' }).waitFor()
-    console.log('PASS shared PDF UI - Preloaded Home uploads, switched source, reused a tool upload, and removed files in tools and Editor.')
+    console.log('PASS shared PDF UI - Preloaded Home uploads, switched source, reused a tool upload, and removed files in tools and Organize Pages.')
   } finally {
     await page.close()
   }
@@ -333,15 +369,17 @@ async function checkFilesPanel(browser, port) {
   }
 }
 
-async function checkEditorUploadAndPageEdits(browser, port) {
+async function checkOrganizerUploadAndPageEdits(browser, port) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   page.setDefaultTimeout(15_000)
   try {
     const source = await PDFDocument.create()
-    source.addPage([200, 300])
+    source.addPage([200, 300]).drawText('Organizer preview text', { x: 20, y: 150, size: 11 })
     source.addPage([300, 400])
     source.addPage([400, 500])
     await page.goto(`${getBaseUrl(port)}/editor`, { waitUntil: 'domcontentloaded' })
+    await page.waitForURL('**/tools?tool=organize-pages')
+    await page.getByRole('heading', { name: 'Organize Pages' }).waitFor()
     await page.locator('input[aria-label="Upload PDF files"]').setInputFiles([
       { name: 'broken.pdf', mimeType: 'application/pdf', buffer: Buffer.from('invalid') },
       { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('not a PDF') },
@@ -351,6 +389,7 @@ async function checkEditorUploadAndPageEdits(browser, port) {
     await page.getByText('notes.txt: Choose a PDF file.').waitFor()
     await page.getByRole('button', { name: /source\.pdf.*3 pages/ }).waitFor()
     await page.locator('canvas[width="200"]').waitFor()
+    await page.locator('.pdf-page-text').getByText('Organizer preview text', { exact: true }).waitFor()
 
     await page.getByRole('button', { name: 'Pages', exact: true }).click()
     await page.getByRole('button', { name: 'Select page 2', exact: true }).click()
@@ -361,6 +400,10 @@ async function checkEditorUploadAndPageEdits(browser, port) {
     await page.getByRole('button', { name: 'Select page 4', exact: true }).click()
     await page.getByRole('button', { name: 'Delete', exact: true }).click()
     await page.getByRole('button', { name: 'Select page 4', exact: true }).waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: 'Undo page edit' }).click()
+    await page.getByRole('button', { name: 'Select page 4', exact: true }).waitFor()
+    await page.getByRole('button', { name: 'Redo page edit' }).click()
+    await page.getByRole('button', { name: 'Select page 4', exact: true }).waitFor({ state: 'detached' })
     await page.locator('canvas[width="300"]').waitFor()
     const [download] = await Promise.all([
       page.waitForEvent('download'),
@@ -368,7 +411,50 @@ async function checkEditorUploadAndPageEdits(browser, port) {
     ])
     const edited = await PDFDocument.load(readFileSync(await download.path()))
     assert.deepEqual(edited.getPages().map(pdfPage => pdfPage.getWidth()), [300, 300, 200])
-    console.log('PASS editor UI - Reported rejected files, rendered the valid PDF, and downloaded reordered, duplicated, and deleted pages.')
+
+    const long = await PDFDocument.create()
+    for (let index = 0; index < 45; index++) long.addPage([200, 300])
+    await page.locator('input[aria-label="Upload PDF files"]').setInputFiles({
+      name: 'long.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await long.save())
+    })
+    const lastPage = page.getByRole('button', { name: 'Select page 45', exact: true })
+    await lastPage.waitFor({ state: 'attached' })
+    await page.getByRole('button', { name: 'Select page 1', exact: true }).locator('img').waitFor()
+    assert.equal(await lastPage.locator('img').count(), 0, 'Offscreen thumbnails should be deferred.')
+    await lastPage.scrollIntoViewIfNeeded()
+    await lastPage.locator('img').waitFor()
+    console.log('PASS organizer UI - Verified undo and redo, downloaded edited pages, and rendered thumbnails on demand.')
+  } finally {
+    await page.close()
+  }
+}
+
+async function checkViewerPreview(browser, port) {
+  const page = await browser.newPage()
+  page.setDefaultTimeout(15_000)
+  try {
+    const source = await PDFDocument.create()
+    source.addPage([200, 300]).drawText('Selectable preview text', { x: 20, y: 150, size: 11 })
+    const bytes = Buffer.from(await source.save())
+    await page.goto(`${getBaseUrl(port)}/tools?tool=view`)
+    await page.locator('.tool-workbench input[type="file"]').setInputFiles({ name: 'original.pdf', mimeType: 'application/pdf', buffer: bytes })
+    const text = page.locator('.pdf-page-text').getByText('Selectable preview text', { exact: true })
+    await text.waitFor()
+    await text.dblclick({ position: { x: 12, y: 5 } })
+    assert.equal(await page.evaluate(() => window.getSelection()?.toString().trim()), 'Selectable')
+    await page.getByRole('button', { name: 'Rotate preview', exact: true }).click()
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector('.pdf-page-preview canvas')
+      return canvas && canvas.width > canvas.height
+    })
+    await text.waitFor()
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Download original', exact: true }).click()
+    ])
+    assert.equal(download.suggestedFilename(), 'original.pdf')
+    assert.deepEqual(readFileSync(await download.path()), bytes)
+    console.log('PASS viewer UI - Verified selectable text and the original download after preview rotation.')
   } finally {
     await page.close()
   }
@@ -426,14 +512,22 @@ async function checkImageExportRange(browser, port) {
     await convert.click()
     const images = page.getByRole('button', { name: /_[12]\.png$/i })
     await images.nth(1).waitFor()
-    const downloadedNames = new Set()
+    const downloadedImages = new Map()
     for (const image of await images.all()) {
       const [download] = await Promise.all([page.waitForEvent('download'), image.click()])
-      downloadedNames.add(download.suggestedFilename())
-      assert.equal(readFileSync(await download.path()).subarray(1, 4).toString('ascii'), 'PNG')
+      const bytes = readFileSync(await download.path())
+      downloadedImages.set(download.suggestedFilename(), bytes)
+      assert.equal(bytes.subarray(1, 4).toString('ascii'), 'PNG')
     }
-    assert.equal(downloadedNames.size, 2, 'Expected a unique output name for each page.')
-    console.log('PASS image export UI - Rejected a reversed range and verified both PNG downloads.')
+    assert.equal(downloadedImages.size, 2, 'Expected a unique output name for each page.')
+    const [archive] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Download all as ZIP' }).click()
+    ])
+    assert.equal(archive.suggestedFilename(), 'pdf-images.zip')
+    const zip = readStoredZip(readFileSync(await archive.path()))
+    assert.deepEqual(zip, downloadedImages)
+    console.log('PASS image export UI - Rejected a reversed range and verified PNG downloads and their ZIP archive.')
   } finally {
     await page.close()
   }
@@ -446,6 +540,9 @@ async function checkHomeAndCatalog(browser, port) {
     await page.goto(getBaseUrl(port))
     await page.getByRole('button', { name: 'Choose PDFs' }).waitFor()
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'Home should fit the mobile viewport.')
+    await page.getByRole('button', { name: /^Compress PDF/ }).click()
+    await page.waitForURL('**/tools?tool=compress')
+    await page.goto(getBaseUrl(port))
     const upload = page.getByLabel('PDF files', { exact: true })
     await upload.setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('text') })
     await page.getByRole('alert').filter({ hasText: 'notes.txt' }).waitFor()
@@ -455,14 +552,23 @@ async function checkHomeAndCatalog(browser, port) {
     await upload.setInputFiles({ name: 'sample.pdf', mimeType: 'application/pdf', buffer: bytes })
     await page.getByText('1 PDF added to your session.').waitFor()
     await page.getByRole('button', { name: /^sample\.pdf/ }).waitFor()
+    assert.equal(await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Editor', exact: true }).count(), 0)
+    await page.getByRole('button', { name: 'Choose a tool', exact: true }).click()
+    await page.getByRole('button', { name: /^Split PDF/ }).click()
+    await page.locator('.tool-workbench').getByText('sample.pdf', { exact: true }).waitFor()
     await page.getByRole('button', { name: 'Browse PDF tools' }).click()
+    const search = page.getByRole('searchbox', { name: 'Search tools' })
+    for (const [alias, tool] of [['shrink', /^Compress PDF/], ['join', /^Merge PDFs/], ['cut', /^Split PDF/], ['scanned', /^OCR Text Recognition/]]) {
+      await search.fill(alias)
+      await page.getByRole('button', { name: tool }).waitFor()
+    }
     await page.getByRole('button', { name: 'OCR', exact: true }).click()
     await page.getByRole('button', { name: 'OCR', exact: true, pressed: true }).waitFor()
-    await page.getByRole('searchbox', { name: 'Search tools' }).fill('no such pdf tool')
+    await search.fill('join')
     await page.getByRole('heading', { name: 'No matching tools' }).waitFor()
     await page.getByRole('button', { name: 'Clear filters' }).click()
     await page.getByRole('button', { name: 'All Tools', exact: true, pressed: true }).waitFor()
-    await page.getByText('31 available', { exact: true }).waitFor()
+    await page.getByRole('button', { name: /^Organize Pages/ }).waitFor()
     await page.goto(`${getBaseUrl(port)}/tools?tool=unknown`)
     await page.getByRole('heading', { name: 'Tool not found' }).waitFor()
     console.log('PASS home and catalog UI - Verified mobile upload feedback, search, category state, and invalid links.')
@@ -498,7 +604,7 @@ async function checkProjectSnapshots(browser, port) {
     await page.getByText('1 PDF ready to save.').waitFor()
     await restore(savedSnapshot)
     await page.getByText('2 PDFs ready to save.').waitFor()
-    await page.getByRole('link', { name: 'Open editor' }).click()
+    await page.getByRole('link', { name: 'Organize pages' }).click()
     await page.getByRole('button', { name: /snapshot-source\.pdf.*2 pages/ }).waitFor()
     await page.getByRole('button', { name: /snapshot-source \(1\)\.pdf.*2 pages/ }).waitFor()
     console.log('PASS project snapshots UI - Round-tripped PDF bytes, rejected a partial restore, and preserved both session files.')
@@ -638,15 +744,17 @@ async function checkResponsiveWorkspaces(browser, port) {
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
     await page.getByText(/^Size: (?!100\.0%|0\.0%)\d/).waitFor()
 
-    await nav.getByRole('link', { name: 'Editor' }).click()
+    await nav.getByRole('link', { name: 'Tools' }).click()
+    await search.fill('organize')
+    await page.getByRole('button', { name: /^Organize Pages/ }).click()
     await page.getByLabel('Upload PDF files').setInputFiles({ name: 'mobile-editor.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await source.save()) })
     await page.getByRole('status').filter({ hasText: 'Opened 1 PDF.' }).waitFor()
-    const editorTabs = page.getByRole('group', { name: 'Editor view' })
-    await editorTabs.getByRole('button', { name: 'Files' }).click()
+    const organizerTabs = page.getByRole('group', { name: 'Organizer view' })
+    await organizerTabs.getByRole('button', { name: 'Files' }).click()
     await page.getByRole('button', { name: /^mobile-editor\.pdf/ }).waitFor()
-    await editorTabs.getByRole('button', { name: 'Pages' }).click()
+    await organizerTabs.getByRole('button', { name: 'Pages' }).click()
     await page.getByRole('complementary', { name: 'Files and pages' }).waitFor()
-    await editorTabs.getByRole('button', { name: 'Preview' }).click()
+    await organizerTabs.getByRole('button', { name: 'Preview' }).click()
     await fitsViewport(page.getByRole('region', { name: 'Document preview' }))
 
     await page.setViewportSize({ width: 1440, height: 900 })
@@ -654,7 +762,7 @@ async function checkResponsiveWorkspaces(browser, port) {
     await search.waitFor()
     await fitsViewport(search)
     assert(await categories.evaluate(node => node.scrollWidth <= node.clientWidth), 'The desktop category column should fit without scrolling sideways.')
-    console.log('PASS responsive UI - Verified touch navigation, mobile filters, crop gesture, editor views, and desktop catalog.')
+    console.log('PASS responsive UI - Verified touch navigation, mobile filters, crop gesture, organizer views, and desktop catalog.')
   } finally {
     await page.close()
   }
@@ -672,11 +780,12 @@ async function checkMobileBrowser(browser, port, device, label) {
       name: 'mobile.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await pdf.save())
     })
     await page.getByRole('status').filter({ hasText: '1 PDF added to your session.' }).waitFor()
-    await page.getByRole('button', { name: 'Open in editor' }).click()
+    await page.getByRole('button', { name: 'Choose a tool', exact: true }).click()
+    await page.getByRole('button', { name: /^Organize Pages/ }).click()
     const preview = page.getByRole('region', { name: 'Document preview' })
     await preview.locator('canvas').waitFor()
-    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Editor content should fit the phone viewport.')
-    const views = page.getByRole('group', { name: 'Editor view' })
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Organizer content should fit the phone viewport.')
+    const views = page.getByRole('group', { name: 'Organizer view' })
     await views.getByRole('button', { name: 'Pages', exact: true }).click()
     await page.getByRole('button', { name: 'Select page 2', exact: true }).click()
     await page.getByRole('button', { name: 'Move up', exact: true }).click()
@@ -842,7 +951,8 @@ async function main() {
     }
     await checkSplitUploadAndDownload(browser, port)
     await checkAdvancedExtractionPreview(browser, port)
-    await checkEditorUploadAndPageEdits(browser, port)
+    await checkOrganizerUploadAndPageEdits(browser, port)
+    await checkViewerPreview(browser, port)
     await checkHomeAndCatalog(browser, port)
     await checkGrayscaleRange(browser, port)
     await checkImageExportRange(browser, port)

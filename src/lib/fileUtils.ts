@@ -30,8 +30,8 @@ export function fileToUint8Array(file: File): Promise<Uint8Array> {
 /**
  * Download data as file
  */
-export function downloadFile(data: Uint8Array, filename: string, mimeType: string = 'application/octet-stream'): void {
-  const blob = new Blob([data as BlobPart], { type: mimeType })
+export function downloadFile(data: Uint8Array | Blob, filename: string, mimeType: string = 'application/octet-stream'): void {
+  const blob = data instanceof Blob ? data : new Blob([data as BlobPart], { type: mimeType })
   const url = URL.createObjectURL(blob)
   
   const link = document.createElement('a')

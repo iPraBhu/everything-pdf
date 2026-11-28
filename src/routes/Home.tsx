@@ -7,6 +7,7 @@ import {
   LockKeyhole,
   FileText,
   Layers,
+  Minimize,
   ScanLine,
   SplitSquareHorizontal
 } from 'lucide-react'
@@ -101,8 +102,8 @@ export function Home() {
             <div className="upload-paper" aria-hidden="true"><CloudUpload className="h-8 w-8" /></div>
             <h2>{isDragActive ? 'Drop PDFs here' : 'Open your PDFs'}</h2>
             <p>Drop files here, or choose one or more PDFs.</p>
-            <button type="button" onClick={open} disabled={isLoading} className="btn btn-primary home-upload-button">
-              {isLoading ? 'Opening PDFs...' : 'Choose PDFs'}
+            <button type="button" onClick={open} disabled={isLoading} className={`btn home-upload-button ${files.length ? 'btn-secondary' : 'btn-primary'}`}>
+              {isLoading ? 'Opening PDFs...' : files.length ? 'Add more PDFs' : 'Choose PDFs'}
             </button>
             <div className="home-privacy"><LockKeyhole className="h-3.5 w-3.5" aria-hidden="true" /> Processed on this device</div>
           </div>
@@ -113,8 +114,8 @@ export function Home() {
             </ul>
           )}
           {files.length > 0 && (
-            <button onClick={() => navigate('/editor')} className="btn btn-secondary mt-3">
-              Open in editor <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            <button type="button" onClick={() => navigate('/tools')} disabled={isLoading} className="btn btn-primary mt-3 w-full sm:w-auto">
+              Choose a tool <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </button>
           )}
         </div>
@@ -126,9 +127,9 @@ export function Home() {
             <div>
               <h2 className="text-3xl text-[color:var(--ink)]">Session files</h2>
             </div>
-            <button onClick={() => navigate('/editor')} className="btn btn-secondary">
-              Open editor
-              <ArrowRight className="h-4 w-4" />
+            <button type="button" onClick={() => navigate('/tools?tool=organize-pages')} className="btn btn-ghost">
+              Organize pages
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
 
@@ -139,7 +140,10 @@ export function Home() {
             {files.map((file) => (
               <div key={file.id} className="card flex min-w-0 items-center gap-1 p-2">
                 <button type="button"
-                  onClick={() => { setActiveFile(file.id); navigate('/editor') }}
+                  onClick={() => {
+                    setActiveFile(file.id)
+                    navigate(`/tools?source=${encodeURIComponent(file.id)}`)
+                  }}
                   className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg p-2 text-left hover:bg-[color:var(--surface-muted)]">
                   {file.thumbnail ? (
                     <img src={file.thumbnail} alt="" className="h-10 w-8 shrink-0 rounded border object-cover" />
@@ -171,6 +175,7 @@ export function Home() {
         <div className="home-task-grid">
           {[
             { name: 'Merge PDFs', detail: 'Combine files in the order you choose.', route: '/tools?tool=merge', icon: Layers, tone: '' },
+            { name: 'Compress PDF', detail: 'Reduce the size of a PDF.', route: '/tools?tool=compress', icon: Minimize, tone: '' },
             { name: 'Split PDF', detail: 'Save ranges as separate files.', route: '/tools?tool=split', icon: SplitSquareHorizontal, tone: 'home-task-blue' },
             { name: 'Make searchable', detail: 'Add searchable text to scans.', route: '/tools?tool=searchable-pdf', icon: ScanLine, tone: 'home-task-green' },
             { name: 'Convert to PDF', detail: 'Turn images, text, and DOCX into PDFs.', route: '/tools?tool=convert-to-pdf', icon: FileText, tone: 'home-task-amber' }

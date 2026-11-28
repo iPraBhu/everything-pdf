@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { ArrowRight, Download, FileCheck2 } from 'lucide-react'
 import { downloadFile, formatFileSize } from '../lib/fileUtils'
 import type { PDFFile } from '../state/store'
+import { ZipDownloadButton } from './ZipDownloadButton'
 
 export function ToolResults({ files, onSelect }: { files: PDFFile[]; onSelect: (id: string) => void }) {
   const region = useRef<HTMLElement>(null)
@@ -20,7 +21,10 @@ export function ToolResults({ files, onSelect }: { files: PDFFile[]; onSelect: (
       {firstId && (
         <section ref={region} aria-labelledby="tool-results-heading"
           className="scroll-m-4 border-b border-[color:var(--line)] bg-[color:var(--bg-strong)] px-3 py-3 sm:px-4">
-          <h2 id="tool-results-heading" className="text-sm font-semibold text-[color:var(--ink)]">Results</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="tool-results-heading" className="text-sm font-semibold text-[color:var(--ink)]">Results</h2>
+            <ZipDownloadButton files={files} filename="pdf-results.zip" />
+          </div>
           <ul className="mt-2 space-y-2">
             {files.map(file => (
               <li key={file.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border bg-[color:var(--bg-elevated)] p-2">
